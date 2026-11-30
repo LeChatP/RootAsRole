@@ -32,6 +32,18 @@ LOG_COMMAND=(journalctl -t dosr -p info)
 TIMESTAMP_DIR=/var/run/rar/ts
 FAILED=0
 
+# where the PAM modules are: /usr/lib/<triplet>/security on Debian, /usr/lib/security on Arch,
+# /usr/lib64/security on Fedora
+LIBRARY_DIRS=(/lib /usr/lib /lib64 /usr/lib64)
+
+# the directory of pam_unix.so, where the test modules go; fails when there is none, so that the
+# module is not built in the current directory, where PAM does not look for it
+pam_module_dir() {
+    local unix
+    unix=$(find "${LIBRARY_DIRS[@]}" -name pam_unix.so -path '*security*' 2>/dev/null | head -n 1)
+    [ -n "$unix" ] && dirname "$unix"
+}
+
 # 0: pass, 77: skip, anything else: fail
 check() {
     local name=$1
@@ -223,8 +235,8 @@ cleanup() {
     remove_policy "$PLANTED_POLICY"
     remove_policy "$E2E_POLICY"
     rm -f "$TTY_SCRIPT" "$NOT_EXECUTABLE"
-    find /lib /usr/lib -name "$ECHO_ON_MODULE" -path '*security*' -delete 2>/dev/null
-    find /lib /usr/lib -name "$MESSAGE_MODULE" -path '*security*' -delete 2>/dev/null
+    find "${LIBRARY_DIRS[@]}" -name "$ECHO_ON_MODULE" -path '*security*' -delete 2>/dev/null
+    find "${LIBRARY_DIRS[@]}" -name "$MESSAGE_MODULE" -path '*security*' -delete 2>/dev/null
     userdel -r "$TEST_USER" 2>/dev/null
 }
 
@@ -723,8 +735,7 @@ pam_rootok_does_not_let_the_caller_in() {
 echo_on_question_is_answered() {
     local dir src out rc=0
     command -v gcc >/dev/null || return 77
-    dir=$(dirname "$(find /lib /usr/lib -name pam_unix.so -path '*security*' 2>/dev/null | head -n 1)")
-    [ -d "$dir" ] || return 77
+    dir=$(pam_module_dir) || return 77
     src=$(mktemp --suffix=.c)
     cat >"$src" <<'EOF'
 #include <security/pam_ext.h>
@@ -764,8 +775,7 @@ EOF
 pam_messages_stay_out_of_the_output() {
     local dir src out err tty_out rc=0
     command -v gcc >/dev/null || return 77
-    dir=$(dirname "$(find /lib /usr/lib -name pam_unix.so -path '*security*' 2>/dev/null | head -n 1)")
-    [ -d "$dir" ] || return 77
+    dir=$(pam_module_dir) || return 77
     src=$(mktemp --suffix=.c)
     cat >"$src" <<'EOF'
 #include <security/pam_ext.h>
@@ -1848,6 +1858,12 @@ terminal_given_to_the_target() {
         return 1
     }
 }
+
+# the terminal checks run dosr under script(1)
+if ! command -v script >/dev/null; then
+    echo "e2e.sh needs script, from util-linux (util-linux-script on Fedora)" >&2
+    exit 1
+fi
 
 trap cleanup EXIT
 setup
