@@ -357,9 +357,15 @@ pub const PAM_CONFIGS: &[&str] = &[
 
 /// The PAM services that an older installer deployed. The Debian one included `common-session`,
 /// whose modules for interactive logins (`pam_systemd`, `pam_wtmpdb`) fail at each run, since dosr
-/// runs PAM as the caller; sudo includes `common-session-noninteractive`.
-const PREVIOUS_PAM_CONFIGS: &[&str] =
-    &["#%PAM-1.0\n@include common-auth\n@include common-account\n@include common-session\n"];
+/// runs PAM as the caller; sudo includes `common-session-noninteractive`. The Red Hat one included
+/// the session stack of `system-auth`, whose `pam_systemd` asks logind for a session at each run
+/// and is refused (`CreateSession failed: PermissionDenied`); the session stack is now the one of
+/// Fedora's `runuser`.
+const PREVIOUS_PAM_CONFIGS: &[&str] = &[
+    "#%PAM-1.0\n@include common-auth\n@include common-account\n@include common-session\n",
+    "#%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth\n\
+     password   include      system-auth\nsession    include      system-auth\n",
+];
 
 /// Whether `content` is a PAM service that the installer deploys, or that an older one deployed:
 /// the administrator did not change it.
@@ -512,6 +518,38 @@ mod tests {
         assert!(!is_deployed_pam_config(&format!(
             "{debian}session required pam_limits.so\n"
         )));
+    }
+
+    #[test]
+    fn test_red_hat_service_opens_no_login_session() {
+        // the session stack of system-auth has pam_systemd: the one of runuser has not
+        let red_hat = pam_config(&OsTarget::Fedora);
+        assert_eq!(red_hat, pam_config(&OsTarget::RedHat));
+        let session: Vec<Vec<&str>> = red_hat
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .filter(|words| words.first() == Some(&"session"))
+            .collect();
+        assert!(!session.is_empty());
+        assert!(!session.iter().any(|words| words.contains(&"include")
+            || words.contains(&"substack")
+            || words.iter().any(|w| w.starts_with("pam_systemd"))));
+        assert!(
+            session
+                .iter()
+                .any(|words| words[1..] == ["required", "pam_unix.so"])
+        );
+        // the authentication and the account are still those of the system
+        for stack in ["auth", "account"] {
+            assert!(red_hat.lines().any(|l| {
+                l.split_whitespace().collect::<Vec<_>>() == [stack, "include", "system-auth"]
+            }));
+        }
+        // the service that 4.3.1 deployed is replaced, and removed by uninstall
+        assert!(PREVIOUS_PAM_CONFIGS.contains(
+            &"#%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth\n\
+              password   include      system-auth\nsession    include      system-auth\n"
+        ));
     }
 
     #[test]
