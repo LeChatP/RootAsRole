@@ -1,0 +1,107 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+assignees: [LeChatP]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report it. Typos are fine, we only need to understand.
+
+        A security vulnerability must not be reported here: follow [SECURITY.md](https://github.com/LeChatP/RootAsRole/blob/main/SECURITY.md) instead.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. As the user alice, run `dosr systemctl restart nginx`
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Output on the terminal
+      description: What dosr or chsr printed.
+      render: shell
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log of dosr
+      description: |
+        dosr does not print on the terminal why it refuses a command or a policy file: the reason is only in the system log. Right after reproducing the bug, run:
+
+        `journalctl -t dosr -t chsr -p info --since "15 minutes ago"`
+
+        As root if your user cannot read the system log. Without systemd, look for `dosr` in `/var/log/auth.log` or `/var/log/secure`.
+
+        Read the lines before pasting them: they can show user names, commands and paths of your policy. Hide what you must, and say where. If there is no line, write "none".
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `dosr -v`. If you are using the sources, add the commit (`git describe --tags`).
+      placeholder: "dosr: version 4.3.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install RootAsRole?
+      options:
+        - A package of my distribution
+        - cargo xtask install, from the sources
+        - cargo install
+        - Another way (say how in the additional context)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: previous
+    attributes:
+      label: Was RootAsRole installed on this system before?
+      description: Another version, or one removed and installed again. What it left behind can explain the bug.
+      options:
+        - "No, this is the first installation"
+        - "Yes"
+        - "I don't know"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of cargo xtask doctor
+      description: |
+        If you installed from the sources, run `cargo xtask doctor` in the source tree and paste its output. It changes nothing: it checks the binaries, the PAM service and the policy files. Run as root, it also checks the immutable flags and the versions of the policy files.
+      render: shell
+
+  - type: input
+    id: os
+    attributes:
+      label: Distribution and version
+      placeholder: openSUSE Tumbleweed 20261204, Debian 13, Fedora 45...
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Anything else that may help, like the part of the policy that is involved (hide what you must).
