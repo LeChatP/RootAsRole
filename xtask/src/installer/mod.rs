@@ -28,6 +28,31 @@ use crate::{
 pub const RAR_BIN_PATH: &str = env!("RAR_BIN_PATH");
 pub const SR_DEST: &str = "dosr";
 pub const CHSR_DEST: &str = "chsr";
+/// Where install puts the manual pages.
+pub const MAN_DIR: &str = "/usr/share/man";
+/// The manual pages that build writes in `target/man/`, compressed with gzip, from their source;
+/// install copies them into [`MAN_DIR`] (see [`install::man_page_dest`]).
+pub const MAN_PAGES: &[(&str, &str)] = &[
+    ("resources/man/en_US.md", "dosr.8"),
+    ("resources/man/fr_FR.md", "fr/dosr.8"),
+];
+
+/// The files that install puts in place, besides the PAM service and the policy: the binaries,
+/// and the manual pages when they were built. Uninstall removes them from this list, so that it
+/// removes what install put, where install put it.
+#[must_use]
+pub fn installed_files() -> Vec<PathBuf> {
+    let mut files = vec![
+        Path::new(RAR_BIN_PATH).join(SR_DEST),
+        Path::new(RAR_BIN_PATH).join(CHSR_DEST),
+    ];
+    files.extend(
+        MAN_PAGES
+            .iter()
+            .filter_map(|(_, page)| install::man_page_dest(Path::new(&format!("{page}.gz")))),
+    );
+    files
+}
 
 #[derive(Debug, Parser, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -393,9 +418,11 @@ pub fn build(opts: &BuildOptions) -> Result<(), anyhow::Error> {
 fn uninstall_plan(opts: &UninstallOptions) -> Vec<String> {
     let mut plan = Vec::new();
     if opts.kind.is_all() || opts.kind.is_sr() {
-        plan.push(format!(
-            "remove {RAR_BIN_PATH}/{SR_DEST} and {RAR_BIN_PATH}/{CHSR_DEST}"
-        ));
+        plan.extend(
+            installed_files()
+                .iter()
+                .map(|file| format!("remove {}", file.display())),
+        );
         plan.push(if opts.clean_config {
             format!("remove /etc/pam.d/{PAM_CONFIG_SERVICE}")
         } else {
@@ -403,9 +430,10 @@ fn uninstall_plan(opts: &UninstallOptions) -> Vec<String> {
         });
         if opts.clean_config {
             plan.push(format!(
-                "remove the immutable flag of {RAR_CFG_PATH} and {RAR_CFG_DATA_PATH}, and remove {RAR_CFG_PATH}"
+                "remove the immutable flags of {RAR_CFG_PATH} and {RAR_CFG_DATA_PATH}, then remove them"
             ));
         }
+        plan.push("leave the files that a package owns to its package manager".into());
     }
     plan
 }
@@ -451,5 +479,39 @@ mod tests {
             "{plan}"
         );
         assert!(!plan.contains(RAR_CFG_PATH), "{plan}");
+        let plan = uninstall_plan(&UninstallOptions {
+            clean_config: true,
+            apply: true,
+            kind: UninstallKind::All,
+        })
+        .join("\n");
+        assert!(plan.contains(RAR_CFG_PATH), "{plan}");
+        assert!(plan.contains(RAR_CFG_DATA_PATH), "{plan}");
+    }
+
+    #[test]
+    fn test_uninstall_removes_what_install_put_where_install_put_it() {
+        let files = installed_files();
+        // uninstall removed the relative paths "dosr" and "chsr", in the working directory
+        for file in &files {
+            assert!(file.is_absolute(), "{}", file.display());
+        }
+        for expected in [
+            Path::new(RAR_BIN_PATH).join(SR_DEST),
+            Path::new(RAR_BIN_PATH).join(CHSR_DEST),
+            PathBuf::from("/usr/share/man/man8/dosr.8.gz"),
+            PathBuf::from("/usr/share/man/fr/man8/dosr.8.gz"),
+        ] {
+            assert!(files.contains(&expected), "{}", expected.display());
+        }
+        // the pages are copied from the paths that build writes, relative to target/man
+        assert_eq!(
+            install::man_page_dest(Path::new("dosr.8.gz")),
+            Some(PathBuf::from("/usr/share/man/man8/dosr.8.gz"))
+        );
+        assert_eq!(
+            install::man_page_dest(Path::new("fr/dosr.8.gz")),
+            Some(PathBuf::from("/usr/share/man/fr/man8/dosr.8.gz"))
+        );
     }
 }

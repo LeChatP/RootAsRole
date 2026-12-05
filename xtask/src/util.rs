@@ -910,6 +910,21 @@ pub fn toggle_lock_config<P: AsRef<Path>>(file: &P, lock: &ImmutableLock) -> io:
     Ok(())
 }
 
+/// Whether the file at `path` has the immutable flag. The flags are read through an open file:
+/// a file that only root can read needs root.
+///
+/// # Errors
+/// When the file cannot be opened, or its file system has no flags.
+pub fn is_immutable<P: AsRef<Path>>(path: P) -> io::Result<bool> {
+    let file = File::open(path)?;
+    let mut val = 0;
+    // SAFETY: FS_IOC_GETFLAGS writes an int through the pointer, `val` is a valid and writable int
+    if unsafe { nix::libc::ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS, &mut val) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(val & FS_IMMUTABLE_FL != 0)
+}
+
 /// # Errors
 /// Will return an error if the file cannot be opened or if the required capabilities cannot be set
 pub fn cap_effective(cap: Cap, enable: bool) -> Result<(), capctl::Error> {

@@ -1,4 +1,4 @@
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use log::{debug, warn};
 
@@ -7,7 +7,7 @@ use crate::{
     util::{change_dir_to_project_root, command_exists, run_checked},
 };
 
-use super::BuildOptions;
+use super::{BuildOptions, MAN_PAGES};
 
 fn build_binary(
     name: &str,
@@ -58,33 +58,22 @@ fn build_manpages() -> Result<(), anyhow::Error> {
         warn!("{command} is not installed: the manual pages are not built");
         return Ok(());
     }
-    fs::create_dir_all("target/man/")?;
-    run_checked(
-        Command::new("pandoc").args([
-            "-s",
-            "-t",
-            "man",
-            "resources/man/en_US.md",
-            "-o",
-            "target/man/dosr.8",
-        ]),
-        "generate English manpage",
-    )?;
-    fs::create_dir_all("target/man/fr")?;
-    run_checked(
-        Command::new("pandoc").args([
-            "-s",
-            "-t",
-            "man",
-            "resources/man/fr_FR.md",
-            "-o",
-            "target/man/fr/dosr.8",
-        ]),
-        "generate French manpage",
-    )?;
+    let built = Path::new("target/man");
+    for (source, page) in MAN_PAGES {
+        let output = built.join(page);
+        if let Some(dir) = output.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        run_checked(
+            Command::new("pandoc")
+                .args(["-s", "-t", "man", source, "-o"])
+                .arg(&output),
+            &format!("generate the manual page {page}"),
+        )?;
+    }
     debug!("Compressing manpages");
     run_checked(
-        Command::new("gzip").args(["target/man/dosr.8", "target/man/fr/dosr.8"]),
+        Command::new("gzip").args(MAN_PAGES.iter().map(|(_, page)| built.join(page))),
         "compress manpages",
     )?;
     debug!("Manpages built");

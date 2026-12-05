@@ -1,13 +1,12 @@
-use std::env::{self, current_exe, set_current_dir};
+use std::env::{self, current_exe};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use capctl::{Cap, CapSet};
 use log::{debug, error, info, warn};
-use nix::NixPath;
 use nix::sys::stat::{Mode, fchmod};
 use nix::unistd::{Gid, Uid};
 
@@ -18,7 +17,7 @@ use crate::util::{
 };
 use anyhow::{Context, anyhow};
 
-use super::{CHSR_DEST, RAR_BIN_PATH, SR_DEST};
+use super::{CHSR_DEST, MAN_DIR, RAR_BIN_PATH, SR_DEST};
 use crate::util::cap_clear;
 
 fn shell_quote(arg: &str) -> String {
@@ -93,72 +92,41 @@ fn copy_executables(profile: Profile) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Where install puts the manual page `file`, a path relative to `target/man/`: a page in a
+/// language directory goes into the manual of that language.
+pub fn man_page_dest(file: &Path) -> Option<PathBuf> {
+    let name = file.file_name()?;
+    let mut dest = PathBuf::from(MAN_DIR);
+    if let Some(lang) = file.parent().and_then(Path::file_name) {
+        dest.push(lang);
+    }
+    dest.push("man8");
+    dest.push(name);
+    Some(dest)
+}
+
 fn copy_docs() -> Result<(), anyhow::Error> {
-    fn exit_directory() -> io::Result<()> {
-        set_current_dir("../..")
-    }
-    fn enter_directory() -> io::Result<()> {
-        set_current_dir("target/man/")
-    }
+    let built = Path::new("target/man");
     // the manual pages are not built without pandoc
-    if !Path::new("target/man").is_dir() {
+    if !built.is_dir() {
         info!("No manual page was built, none is installed");
         return Ok(());
     }
-    enter_directory()?;
-
-    for file in glob::glob("**/*")
-        .map_err(|_| exit_directory())
-        .expect("Failed to read glob pattern")
-    {
-        let file = file.inspect_err(|_| {
-            exit_directory().expect("Failed to exit directory");
-        })?;
+    for file in glob::glob("target/man/**/*").context("Failed to read glob pattern")? {
+        let file = file?;
         if file.is_dir() {
             continue;
         }
-
-        let file_name = &file
-            .file_name()
-            .ok_or_else(|| {
-                exit_directory().expect("Failed to exit directory");
-                anyhow!("Failed to get the file name")
-            })?
-            .to_str()
-            .ok_or_else(|| {
-                exit_directory().expect("Failed to exit directory");
-                anyhow!("Failed to get the file name")
-            })?;
-        let lang = file.parent();
-        if lang.is_some_and(|p| !NixPath::is_empty(p)) {
-            let lang = lang.expect("Failed to get Lang path");
-            //println!("lang: {:?}", lang);
-            let lang = lang.file_name().ok_or_else(|| {
-                exit_directory().expect("Failed to exit directory");
-                anyhow!("Failed to get the language")
-            })?;
-            let lang = lang.to_str().ok_or_else(|| {
-                exit_directory().expect("Failed to exit directory");
-                anyhow!("Failed to get the language")
-            })?;
-            let dest = format!("/usr/share/man/{lang}/man8/{file_name}");
-            debug!("Copying file: {} to {dest}", file.display());
-            fs::copy(&file, &dest)
-                .inspect_err(|_| {
-                    exit_directory().expect("Failed to exit directory");
-                })
-                .context(format!("Unable to copy {} to {dest}", file.display()))?;
-        } else {
-            let dest = format!("/usr/share/man/man8/{file_name}");
-            debug!("Copying file: {} to {dest}", file.display());
-            fs::copy(&file, &dest)
-                .inspect_err(|_| {
-                    exit_directory().expect("Failed to exit directory");
-                })
-                .context(format!("Unable to copy {} to {dest}", file.display()))?;
-        }
+        let dest = man_page_dest(file.strip_prefix(built)?)
+            .with_context(|| format!("{} has no file name", file.display()))?;
+        debug!("Copying file: {} to {}", file.display(), dest.display());
+        fs::copy(&file, &dest)
+            .with_context(|| format!("Unable to copy {} to {}", file.display(), dest.display()))?;
+        // the copy has the mode of the built page, which the umask of the user made: 0664 with
+        // a umask of 002, a page that the group root could write
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("Unable to set the mode of {}", dest.display()))?;
     }
-    exit_directory()?;
     Ok(())
 }
 
