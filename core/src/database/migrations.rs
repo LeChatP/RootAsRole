@@ -100,6 +100,12 @@ pub const DOCUMENT_MIGRATIONS: &[Migration<Value>] = &[
         up: unchanged,
         down: unchanged,
     },
+    Migration {
+        from: || Version::new(4, 3, 1),
+        to: || Version::new(4, 3, 2),
+        up: unchanged,
+        down: unchanged,
+    },
 ];
 
 /// The keys that CBOR writes with one character since 4.3.0, with the names that 4.2.0 reads.
