@@ -8,6 +8,8 @@ ROOT_FILE=/etc/security/rootasrole.json
 POLICY_DIR=/etc/security/rootasrole.d
 E2E_POLICY="$POLICY_DIR/e2e.json"
 PLANTED_POLICY="$POLICY_DIR/planted.json"
+# a policy file whose task allows any command, written by command_not_found_is_said
+ANY_POLICY="$POLICY_DIR/any.json"
 TEST_USER=rar-e2e
 TEST_PASSWORD=rar-e2e-password
 UNIT=rar-e2e
@@ -233,6 +235,7 @@ cleanup() {
     rm -f "/etc/systemd/system/$UNIT.service"
     systemctl daemon-reload
     remove_policy "$PLANTED_POLICY"
+    remove_policy "$ANY_POLICY"
     remove_policy "$E2E_POLICY"
     rm -f "$TTY_SCRIPT" "$NOT_EXECUTABLE"
     find "${LIBRARY_DIRS[@]}" -name "$ECHO_ON_MODULE" -path '*security*' -delete 2>/dev/null
@@ -1258,6 +1261,37 @@ missing_group_leaves_the_task_out() {
     return 1
 }
 
+# a task that allows any command (the default policy) and whose PATH does not have the one typed:
+# dosr says that it is not found. The policy file was skipped before, "Configuration error".
+command_not_found_is_said() {
+    local out code found
+    write_policy "$ANY_POLICY" "$(
+        cat <<EOF
+{
+  "version": "$(installed_version)",
+  "options": { "authentication": "skip" },
+  "roles": [{
+    "name": "e2e-any",
+    "actors": [{ "user": "$TEST_USER" }],
+    "tasks": [{
+      "name": "any",
+      "options": { "path": { "default": "delete", "add": ["/usr/bin"] } },
+      "commands": { "default": "all" }
+    }]
+  }]
+}
+EOF
+    )"
+    out=$(as_user dosr rar-e2e-no-such-command 2>&1)
+    code=$?
+    as_user dosr -r e2e-any true
+    found=$?
+    remove_policy "$ANY_POLICY"
+    [ "$code" -eq 1 ] && [ "$found" -eq 0 ] &&
+        grep -qF 'dosr: rar-e2e-no-such-command: command not found' <<<"$out" &&
+        ! grep -qF 'Configuration error' <<<"$out"
+}
+
 # a top-level alternation is anchored on both sides: ^one|two$ allows one or two alone, no longer
 # any arguments that start with one or end with two
 alternation_is_anchored() {
@@ -1917,6 +1951,7 @@ check "dosr -i shows None for a task without capabilities" info_shows_no_capabil
 check "a task that changes the user gives the groups of the target user" groups_of_the_target_user
 check "from: caller keeps the groups of the caller" groups_of_the_caller_with_from
 check "a task whose group does not exist is left out" missing_group_leaves_the_task_out
+check "a command that the PATH of a task allowing any command does not have is not found" command_not_found_is_said
 check "a top-level alternation is anchored on both sides" alternation_is_anchored
 check "the terminal of a command run as another user stays with the caller" terminal_stays_with_the_caller
 check "tty owner target gives the terminal to the user of the command" terminal_given_to_the_target
