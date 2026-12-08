@@ -56,7 +56,7 @@ body:
     attributes:
       label: Version
       description: The output of `dosr -v`. If you are using the sources, add the commit (`git describe --tags`).
-      placeholder: "dosr: version 4.3.1"
+      placeholder: "dosr: version 4.3.2"
     validations:
       required: true
 

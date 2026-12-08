@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "rootasrole"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "bitflags 2.13.2",
  "bon",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "rootasrole-core"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "bitflags 2.13.2",
  "bon",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "rootasrole-exec"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "capctl",
  "libc",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "anyhow",
  "capctl",
