@@ -892,16 +892,20 @@ mod tests {
         //convert json to cbor4ii
         let cbor = convert_json_to_cbor(&json);
         let cli = Cli::builder().cmd_path("ls").build();
+        let mut cred = Cred::builder()
+            .curdir()
+            .unwrap()
+            .groups()
+            .unwrap()
+            .user()
+            .unwrap()
+            .build();
+        // the groups of the caller come from getgroups(2), which may not hold the primary group
+        // (a build user without supplementary groups): the caller is given the group of the role
+        cred.groups = vec![rootasrole_core::util::Either::Right(getgid())];
         let deserializer = ConfigFinderDeserializer {
             cli: &cli,
-            cred: &Cred::builder()
-                .curdir()
-                .unwrap()
-                .groups()
-                .unwrap()
-                .user()
-                .unwrap()
-                .build(),
+            cred: &cred,
         };
         let result: Result<DConfigFinder<'_>, _> = deserializer.deserialize(
             &mut cbor4ii::serde::Deserializer::new(SliceReader::new(cbor.as_slice())),

@@ -1160,8 +1160,8 @@ mod tests {
     fn test_make_cred() {
         let user = make_cred().unwrap();
         assert_eq!(user.user.uid, getuid());
-        assert!(!user.groups.is_empty());
-        // the groups of the caller are its ids, never looked up
+        // the groups of the caller are its ids, never looked up; a build user may have none
+        // (the mock of Fedora COPR), getgroups(2) does not give the primary group then
         assert_eq!(
             user.groups
                 .iter()

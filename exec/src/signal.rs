@@ -431,6 +431,28 @@ mod tests {
         assert!(cleaned, "the shell cleaned up");
     }
 
+    /// The real, effective and saved uids of a process, from `/proc/<pid>/status`.
+    fn uids(pid: &str) -> Option<[u32; 3]> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let line = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+        let mut ids = line.split_whitespace().map(str::parse::<u32>);
+        Some([ids.next()?.ok()?, ids.next()?.ok()?, ids.next()?.ok()?])
+    }
+
+    /// Whether the kernel lets this process signal PID 1 without `CAP_KILL`: its real or
+    /// effective uid is the real or saved uid of PID 1 (kill(2)). In a container, init can belong
+    /// to the build user (the systemd-nspawn mock of Fedora COPR).
+    fn may_signal_init_without_cap_kill() -> bool {
+        let (Some([real, effective, _]), Some([init_real, _, init_saved])) =
+            (uids("self"), uids("1"))
+        else {
+            return false;
+        };
+        [real, effective]
+            .iter()
+            .any(|uid| *uid == init_real || *uid == init_saved)
+    }
+
     // a process of another user (init) takes no signal from the runner without CAP_KILL; with it
     // permitted, the signal goes, and the effective set is given back after (signal 0 only checks)
     #[test]
@@ -443,7 +465,8 @@ mod tests {
         state.set_current().unwrap();
         let before = CapState::get_current().unwrap();
         let sent = signal::signal_child(1, 0, false);
-        if before.permitted.has(Cap::KILL) {
+        // an init of the same user needs no capability: only the restored set is checked then
+        if before.permitted.has(Cap::KILL) || may_signal_init_without_cap_kill() {
             sent.unwrap();
         } else {
             assert_eq!(sent.unwrap_err().raw_os_error(), Some(libc::EPERM));
