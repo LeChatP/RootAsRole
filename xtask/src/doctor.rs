@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-use capctl::{Cap, CapSet, caps::FileCaps};
+use capctl::caps::FileCaps;
 use clap::Parser;
 use log::{error, info, warn};
 use serde_json::Value;
@@ -23,7 +23,7 @@ use crate::{
     installer::{CHSR_DEST, RAR_BIN_PATH, SR_DEST, dependencies},
     util::{
         OsTarget, PACKAGE_VERSION, PAM_CONFIG_SERVICE, RAR_CFG_DATA_PATH, RAR_CFG_PATH,
-        RAR_CFG_TYPE, command_exists, detect_priv_bin, get_os, is_immutable,
+        RAR_CFG_TYPE, command_exists, detect_priv_bin, get_os, is_immutable, missing_file_caps,
     },
 };
 
@@ -214,19 +214,6 @@ fn check_installation(findings: &mut Findings, os: Option<&OsTarget>) {
         Path::new(RAR_CFG_DATA_PATH),
         dosr_there,
     );
-}
-
-/// The capabilities that dosr needs from its file (see `missing_privileges_reason` of dosr).
-fn missing_file_caps(permitted: CapSet) -> Vec<String> {
-    let mut missing: Vec<String> = [Cap::SETPCAP, Cap::SETUID]
-        .into_iter()
-        .filter(|cap| !permitted.has(*cap))
-        .map(|cap| cap.to_string())
-        .collect();
-    if !permitted.has(Cap::DAC_READ_SEARCH) && !permitted.has(Cap::DAC_OVERRIDE) {
-        missing.push("dac_read_search or dac_override".into());
-    }
-    missing
 }
 
 /// The mount options of the file system of `path`, from `/proc/mounts`.
@@ -486,7 +473,8 @@ fn check_permissions(findings: &mut Findings, path: &Path) {
             "{shown} can be written by other users: dosr refuses it"
         )),
         Ok(meta) if meta.mode() & 0o004 != 0 => findings.note(format!(
-            "{shown} can be read by other users: dosr warns about it, `chmod o-r` it"
+            "{shown} can be read by other users: dosr warns about it, `{}` hides it",
+            hide_from_others(path, is_immutable(path).unwrap_or(false))
         )),
         Ok(_) => {}
         Err(e) => findings.note(format!("{shown}: {e}")),
@@ -498,6 +486,17 @@ fn check_permissions(findings: &mut Findings, path: &Path) {
             "{} can be written by other users: dosr refuses the policy files in it",
             dir.display()
         ));
+    }
+}
+
+/// The command that removes the read permission of other users on `path`: `chmod` fails on an
+/// immutable file, whose flag is lifted first, then set again.
+fn hide_from_others(path: &Path, immutable: bool) -> String {
+    let path = path.display();
+    if immutable {
+        format!("chattr -i {path} && chmod o-r {path} && chattr +i {path}")
+    } else {
+        format!("chmod o-r {path}")
     }
 }
 
@@ -678,6 +677,8 @@ fn check_with_chsr(findings: &mut Findings) {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use capctl::{Cap, CapSet};
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -773,6 +774,20 @@ mod tests {
     }
 
     #[test]
+    fn test_the_hint_for_a_readable_file_lifts_its_immutable_flag() {
+        let path = Path::new("/etc/security/rootasrole.json");
+        assert_eq!(
+            hide_from_others(path, false),
+            "chmod o-r /etc/security/rootasrole.json"
+        );
+        // chmod fails on an immutable file
+        assert_eq!(
+            hide_from_others(path, true),
+            "chattr -i /etc/security/rootasrole.json && chmod o-r /etc/security/rootasrole.json && chattr +i /etc/security/rootasrole.json"
+        );
+    }
+
+    #[test]
     fn test_the_policy_as_dosr_reads_it() {
         let dir = temp_dir("policy");
         let root = dir.join("rootasrole.json");
@@ -804,7 +819,9 @@ mod tests {
             0o644,
         );
         let findings = check(true);
+        // a file without the immutable flag takes chmod
         assert!(findings.has(Level::Note, "read by other users"));
+        assert!(findings.has(Level::Note, &format!("`chmod o-r {}`", root.display())));
         // a file system without flags gives a note, one with them a problem
         assert!(
             findings.has(Level::Problem, "no immutable flag")

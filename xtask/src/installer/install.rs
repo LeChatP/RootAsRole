@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
+use std::process::Command;
 
 use capctl::{Cap, CapSet};
 use log::{debug, error, info, warn};
@@ -12,8 +12,8 @@ use nix::unistd::{Gid, Uid};
 
 use crate::installer::Profile;
 use crate::util::{
-    BOLD, RED, RST, change_dir_to_project_root, detect_priv_bin, is_run0_command, is_su_command,
-    run_checked,
+    BOLD, PRIV_BINS, RED, RST, change_dir_to_project_root, detect_priv_bin, is_run0_command,
+    is_su_command, is_systemd_run_command, run_checked, run_status,
 };
 use anyhow::{Context, anyhow};
 
@@ -186,6 +186,65 @@ fn cap_effective(state: &mut capctl::CapState, cap: Cap) -> Result<(), anyhow::E
     Ok(())
 }
 
+/// The command that runs `exe install --nested-install` through `priv_exe`, which keeps the
+/// name it was found by. su takes a shell command. run0 and systemd-run start a system service:
+/// with `--pipe` they stay attached to the terminal, wait for it and return its exit code (without
+/// it, systemd-run returns as soon as the service starts, a failure included); the service runs a
+/// shell of the system, which runs the installer. systemd-run is given the working directory too,
+/// which run0 keeps for root.
+#[must_use]
+pub fn escalation_command(priv_exe: &Path, exe: &str, profile: Profile) -> Command {
+    let mut args = vec![
+        shell_quote(exe),
+        "install".into(),
+        "--nested-install".into(),
+    ];
+    if profile.is_debug() {
+        args.push("--debug".into());
+    }
+    let mut command = Command::new(priv_exe);
+    if is_su_command(priv_exe) {
+        command.arg("-c").arg(args.join(" "));
+    } else if is_run0_command(priv_exe) {
+        command.args(["--pipe", "sh", "-c"]).arg(args.join(" "));
+    } else if is_systemd_run_command(priv_exe) {
+        command
+            .args([
+                "--quiet",
+                "--collect",
+                "--wait",
+                "--pipe",
+                "--same-dir",
+                "sh",
+                "-c",
+            ])
+            .arg(args.join(" "));
+    } else {
+        command.arg(exe).arg("install").arg("--nested-install");
+        if profile.is_debug() {
+            command.arg("--debug");
+        }
+    }
+    command
+}
+
+/// Why the installer that run0 or systemd-run started may have failed, from the exit code that
+/// they return: the system service could not enter the working directory (200, CHDIR) or run it
+/// (203, EXEC), or its shell could not run it (126, 127). A service started by the service manager does not run in the session of the
+/// caller, as sudo, su and dosr do: `SELinux`, a mount option or the protection of home
+/// directories may keep it from running a program built in a home directory. Nothing is copied
+/// to work around it: the installer reads the build tree from there anyway.
+#[must_use]
+pub fn escalation_hint(priv_exe: &Path, code: Option<i32>, exe: &str) -> Option<String> {
+    let service = is_run0_command(priv_exe) || is_systemd_run_command(priv_exe);
+    (service && matches!(code, Some(126 | 127 | 200 | 203))).then(|| {
+        format!(
+            "The system service that {} started could not run {exe}: a service may not be allowed to run, or to see, a program in a home directory (SELinux, mount options, ProtectHome; see `journalctl -u 'run-*'`). Elevate with sudo, su or dosr (-p), or build in a directory that system services can run from",
+            priv_exe.display()
+        )
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn install(
     priv_exe: Option<&Path>,
@@ -215,19 +274,14 @@ pub fn install(
             ));
         }
 
-        let priv_bin = detect_priv_bin();
-        let priv_exe = priv_exe
-            .or(priv_bin.as_deref())
-            .context("Privileged binary is required")
-            .map_err(|_| {
-                anyhow::Error::msg(format!(
-                    "Please run {} as an administrator.",
-                    current_exe()
-                        .unwrap_or_else(|_| PathBuf::from_str("the command").unwrap())
-                        .to_str()
-                        .expect("Failed to convert current exe path to string")
-                ))
-            })?;
+        let detected = priv_exe.is_none().then(detect_priv_bin).flatten();
+        let priv_exe = priv_exe.or(detected.as_deref()).ok_or_else(|| {
+            anyhow!(
+                "No program to elevate the installer was found ({SR_DEST}, {}): run {} as an administrator, or name one with -p",
+                PRIV_BINS.join(", "),
+                current_exe().map_or_else(|_| "xtask".into(), |exe| exe.display().to_string())
+            )
+        })?;
         change_dir_to_project_root()?; // change to the root of the project before elevating privileges
         unsafe { env::set_var("ROOTASROLE_INSTALLER_NESTED", "1") };
         log::warn!("Elevating privileges...");
@@ -236,51 +290,18 @@ pub fn install(
             .to_str()
             .context("Failed to get current exe path")?
             .to_string();
-        let mut command = std::process::Command::new(priv_exe);
-        if is_su_command(priv_exe) {
-            let mut shell_cmd_args = vec![
-                shell_quote(&current_exe_str),
-                "install".to_string(),
-                "--nested-install".to_string(),
-            ];
-            if profile.is_debug() {
-                shell_cmd_args.push("--debug".to_string());
+        let mut command = escalation_command(priv_exe, &current_exe_str, profile);
+        let status = run_status(&mut command, "run privileged installer")
+            .context("Failed to run privileged binary")?;
+        if !status.success() {
+            if let Some(hint) = escalation_hint(priv_exe, status.code(), &current_exe_str) {
+                error!("{hint}");
             }
-            let shell_cmd = shell_cmd_args.join(" ");
-            command.arg("-c").arg(shell_cmd);
-        } else if is_run0_command(priv_exe) {
-            let mut shell_cmd_args = vec![
-                shell_quote(&current_exe_str),
-                "install".to_string(),
-                "--nested-install".to_string(),
-            ];
-            if profile.is_debug() {
-                shell_cmd_args.push("--debug".to_string());
-            }
-            let shell_cmd = shell_cmd_args.join(" ");
-            command.arg("--pipe").arg("sh").arg("-c").arg(shell_cmd);
-        } else {
-            command
-                .arg(&current_exe_str)
-                .arg("install")
-                .arg("--nested-install");
-            if profile.is_debug() {
-                command.arg("--debug");
-            }
+            return Err(anyhow!(
+                "The privileged installer failed through {} ({status}): run {current_exe_str} as an administrator, or name another program with -p",
+                priv_exe.display()
+            ));
         }
-        run_checked(&mut command, "run privileged installer")
-            .context("Failed to run privileged binary")
-            .map_err(|e| {
-                error!("{e}");
-                anyhow::Error::msg(format!(
-                    "Failed to run privileged binary. Please run {} as an administrator.",
-                    current_exe()
-                        .unwrap_or_else(|_| PathBuf::from_str("the command")
-                            .expect("Failed to get current exe path"))
-                        .to_str()
-                        .expect("Failed to convert current exe path to string")
-                ))
-            })?;
         return Ok(Elevated::Yes);
     }
     unsafe { env::remove_var("ROOTASROLE_INSTALLER_NESTED") };
@@ -327,4 +348,67 @@ pub fn install(
         .context("Failed to clean the project")?;
     }
     Ok(Elevated::No)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn test_the_command_of_each_escalation() {
+        let exe = "/home/me/Root As Role/target/release/xtask";
+        let shell = "'/home/me/Root As Role/target/release/xtask' install --nested-install";
+        // run0 was given its target, systemd-run, and took the last branch: detached
+        let run0 = escalation_command(Path::new("/usr/bin/run0"), exe, Profile::Release);
+        assert_eq!(run0.get_program(), "/usr/bin/run0");
+        assert_eq!(args(&run0), ["--pipe", "sh", "-c", shell]);
+        let systemd_run =
+            escalation_command(Path::new("/usr/bin/systemd-run"), exe, Profile::Release);
+        assert_eq!(
+            args(&systemd_run),
+            [
+                "--quiet",
+                "--collect",
+                "--wait",
+                "--pipe",
+                "--same-dir",
+                "sh",
+                "-c",
+                shell
+            ]
+        );
+        let su = escalation_command(Path::new("/usr/bin/su"), exe, Profile::Debug);
+        assert_eq!(args(&su), ["-c", &format!("{shell} --debug")]);
+        let sudo = escalation_command(Path::new("/usr/bin/sudo"), exe, Profile::Debug);
+        assert_eq!(args(&sudo), [exe, "install", "--nested-install", "--debug"]);
+    }
+
+    #[test]
+    fn test_why_a_service_could_not_run_the_installer() {
+        let exe = "/home/me/RootAsRole/target/release/xtask";
+        for (priv_exe, code, hint) in [
+            ("/usr/bin/run0", Some(203), true),
+            ("/usr/bin/systemd-run", Some(126), true),
+            ("/usr/bin/run0", Some(127), true),
+            ("/usr/bin/run0", Some(200), true),
+            // the installer itself failed
+            ("/usr/bin/run0", Some(1), false),
+            ("/usr/bin/run0", None, false),
+            // sudo, su and dosr run it in the session of the caller
+            ("/usr/bin/sudo", Some(203), false),
+        ] {
+            let found = escalation_hint(Path::new(priv_exe), code, exe);
+            assert_eq!(found.is_some(), hint, "{priv_exe} {code:?}");
+            if let Some(found) = found {
+                assert!(found.contains(exe) && found.contains("-p"), "{found}");
+            }
+        }
+    }
 }

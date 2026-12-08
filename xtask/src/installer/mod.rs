@@ -21,8 +21,8 @@ use crate::util::path_exe_from_env;
 use crate::{
     configure,
     util::{
-        OsTarget, PAM_CONFIG_SERVICE, RAR_CFG_DATA_PATH, RAR_CFG_PATH, detect_priv_bin, get_os,
-        is_dry_run,
+        OsTarget, PAM_CONFIG_SERVICE, PRIV_BINS, RAR_CFG_DATA_PATH, RAR_CFG_PATH, detect_priv_bin,
+        get_os, is_dry_run,
     },
 };
 pub const RAR_BIN_PATH: &str = env!("RAR_BIN_PATH");
@@ -311,6 +311,23 @@ pub fn configure(os: Option<OsTarget>) -> Result<(), anyhow::Error> {
     configure::configure(os)
 }
 
+/// The program named with `-p`, as found in the directories of `path` (a `PATH` value), or by its
+/// path. A name that is not found is an error: the installer never elevates through another
+/// program than the one asked for.
+fn resolve_priv_bin(path: &str, name: &Path) -> Result<PathBuf, anyhow::Error> {
+    path_exe_from_env(&path.split(':').collect::<Vec<_>>(), name).ok_or_else(|| {
+        anyhow!(
+            "{}, given with -p, is not an executable file{}",
+            name.display(),
+            if name.as_os_str().as_encoded_bytes().contains(&b'/') {
+                String::new()
+            } else {
+                " found in PATH".into()
+            }
+        )
+    })
+}
+
 /// What the privileged part of `install` would change, for a dry run: these steps change the
 /// system without a command that a dry run could print.
 fn install_plan(opts: &InstallOptions, priv_bin: Option<&Path>) -> Vec<String> {
@@ -328,7 +345,12 @@ fn install_plan(opts: &InstallOptions, priv_bin: Option<&Path>) -> Vec<String> {
                 .map(Path::to_path_buf)
                 .or_else(detect_priv_bin)
                 .map_or_else(
-                    || "stop: no privilege escalation (dosr, sudo, doas, please) was found".into(),
+                    || {
+                        format!(
+                            "stop: no privilege escalation ({SR_DEST}, {}) was found",
+                            PRIV_BINS.join(", ")
+                        )
+                    },
                     |priv_bin| {
                         format!(
                             "run {} {exe} install --nested-install, to do the rest with privileges",
@@ -354,21 +376,21 @@ fn install_plan(opts: &InstallOptions, priv_bin: Option<&Path>) -> Vec<String> {
 
 pub fn install(opts: &InstallOptions) -> Result<(), anyhow::Error> {
     let os = get_os(opts.os.as_ref())?;
+    // the program asked for is checked before the build; another one is only looked for when
+    // the installer elevates
     let priv_bin = opts
         .build_opts
         .priv_bin
-        .clone()
-        .or_else(detect_priv_bin)
-        .and_then(|bin| {
-            path_exe_from_env(
+        .as_deref()
+        .map(|name| {
+            resolve_priv_bin(
                 &std::env::var_os("PATH")
                     .unwrap_or_default()
-                    .to_string_lossy()
-                    .split(':')
-                    .collect::<Vec<_>>(),
-                bin,
+                    .to_string_lossy(),
+                name,
             )
-        });
+        })
+        .transpose()?;
     if opts.install_dependencies {
         warn!(
             "-i is deprecated and does nothing: xtask checks the packages, install the missing ones yourself"
@@ -487,6 +509,29 @@ mod tests {
         .join("\n");
         assert!(plan.contains(RAR_CFG_PATH), "{plan}");
         assert!(plan.contains(RAR_CFG_DATA_PATH), "{plan}");
+    }
+
+    #[test]
+    fn test_a_privilege_program_that_is_not_found_stops_the_installation() {
+        // it fell back to the detection, which took a dosr without policy
+        let error = resolve_priv_bin("/usr/bin:/bin", Path::new("systemd-run0"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("systemd-run0") && error.contains("PATH"),
+            "{error}"
+        );
+        let error = resolve_priv_bin("/usr/bin", Path::new("/nowhere/sudo"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("/nowhere/sudo") && !error.contains("PATH"),
+            "{error}"
+        );
+        assert_eq!(
+            resolve_priv_bin("/rar-nowhere:/bin:/usr/bin", Path::new("sh")).unwrap(),
+            PathBuf::from("/bin/sh")
+        );
     }
 
     #[test]

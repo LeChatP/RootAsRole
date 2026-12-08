@@ -13,8 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use capctl::Cap;
-use capctl::CapState;
+use capctl::{Cap, CapSet, CapState, caps::FileCaps};
 use clap::ValueEnum;
 use jiff::SignedDuration;
 use konst::{eq_str, iter, option, result, string};
@@ -23,6 +22,11 @@ use nix::libc::{FS_IOC_GETFLAGS, FS_IOC_SETFLAGS};
 use semver::Version;
 use serde::{Deserialize, Serialize, de};
 use serde_json::Value;
+
+use crate::{
+    configure::{PolicyFiles, policy_files},
+    installer::{RAR_BIN_PATH, SR_DEST},
+};
 
 #[derive(Debug, Clone, ValueEnum, PartialEq, Eq, Hash)]
 #[clap(rename_all = "lowercase")]
@@ -848,6 +852,21 @@ pub fn run_checked(command: &mut Command, action: &str) -> Result<(), anyhow::Er
     Ok(())
 }
 
+/// Run `command` and return how it ended, a failure included: the caller tells why it failed.
+///
+/// # Errors
+///
+/// Will return an error if the command cannot be started
+pub fn run_status(command: &mut Command, action: &str) -> Result<ExitStatus, anyhow::Error> {
+    if is_dry_run() {
+        return status_checked(command, action);
+    }
+    log_command_execution(command, action);
+    command
+        .status()
+        .with_context(|| format!("Failed to {action}: {command:?}"))
+}
+
 fn log_command_execution(command: &Command, action: &str) {
     info!(
         "{BOLD}Running:{RED} {}{RST}\n{BOLD}  Objective -->{RST}{GREEN} {}{RST}",
@@ -1028,20 +1047,83 @@ fn is_executable(path: &Path) -> bool {
     false
 }
 
+/// The capabilities that dosr needs from its file, missing from `permitted` (see
+/// `missing_privileges_reason` of dosr).
+#[must_use]
+pub fn missing_file_caps(permitted: CapSet) -> Vec<String> {
+    let mut missing: Vec<String> = [Cap::SETPCAP, Cap::SETUID]
+        .into_iter()
+        .filter(|cap| !permitted.has(*cap))
+        .map(|cap| cap.to_string())
+        .collect();
+    if !permitted.has(Cap::DAC_READ_SEARCH) && !permitted.has(Cap::DAC_OVERRIDE) {
+        missing.push("dac_read_search or dac_override".into());
+    }
+    missing
+}
+
+/// Why the dosr at `dosr` cannot run the installer, with the policy at `root` and `policy`.
+///
+/// Its policy is missing, or left without its root file, or its file lacks the capabilities that
+/// it needs. Such a dosr fails ("Execution failed", "Configuration error", "Insufficient
+/// privileges"), so another program elevates. A root file without the policy of the build may
+/// name another one: that dosr is tried.
+#[must_use]
+pub fn dosr_unusable(dosr: &Path, root: &Path, policy: &Path) -> Option<String> {
+    match policy_files(root, policy) {
+        PolicyFiles::Present | PolicyFiles::RootOnly => {}
+        PolicyFiles::Missing => {
+            return Some(format!(
+                "it has no policy, neither {} nor {}",
+                root.display(),
+                policy.display()
+            ));
+        }
+        PolicyFiles::PolicyOnly => {
+            return Some(format!(
+                "{} is there without {} (see cargo xtask doctor)",
+                policy.display(),
+                root.display()
+            ));
+        }
+    }
+    match FileCaps::get_for_file(dosr) {
+        Ok(Some(caps)) if missing_file_caps(caps.permitted).is_empty() => None,
+        Ok(Some(caps)) => Some(format!(
+            "its file lacks the capabilities {}",
+            missing_file_caps(caps.permitted).join(", ")
+        )),
+        Ok(None) => Some("its file has no capabilities".into()),
+        Err(e) => Some(format!("its capabilities cannot be read: {e}")),
+    }
+}
+
+/// The programs that elevate the installer, in the order they are looked for, after dosr.
+pub const PRIV_BINS: &[&str] = &[
+    "/usr/bin/sudo",
+    "/usr/bin/doas",
+    "/usr/bin/please",
+    "/usr/bin/run0",
+];
+
+/// The program that elevates the installer: the installed dosr when it can work, else the first
+/// of [`PRIV_BINS`] that is installed.
 #[must_use]
 pub fn detect_priv_bin() -> Option<PathBuf> {
-    // is /usr/bin/dosr exist ?
-    if std::fs::metadata("/usr/bin/dosr").is_ok() {
-        Some("/usr/bin/dosr".into())
-    } else if std::fs::metadata("/usr/bin/sudo").is_ok() {
-        Some("/usr/bin/sudo".into())
-    } else if std::fs::metadata("/usr/bin/doas").is_ok() {
-        Some("/usr/bin/doas".into())
-    } else if std::fs::metadata("/usr/bin/please").is_ok() {
-        Some("/usr/bin/please".into())
-    } else {
-        None
+    let dosr = Path::new(RAR_BIN_PATH).join(SR_DEST);
+    if dosr.exists() {
+        match dosr_unusable(&dosr, Path::new(RAR_CFG_PATH), Path::new(RAR_CFG_DATA_PATH)) {
+            None => return Some(dosr),
+            Some(reason) => info!(
+                "{} is not used to elevate the installer: {reason}",
+                dosr.display()
+            ),
+        }
     }
+    PRIV_BINS
+        .iter()
+        .map(PathBuf::from)
+        .find(|priv_bin| is_executable(priv_bin))
 }
 
 /// # Errors
@@ -1062,18 +1144,35 @@ pub fn is_run0_command(priv_bin: &Path) -> bool {
     priv_bin.file_name().is_some_and(|name| name == "run0")
 }
 
+#[must_use]
+pub fn is_systemd_run_command(priv_bin: &Path) -> bool {
+    priv_bin
+        .file_name()
+        .is_some_and(|name| name == "systemd-run")
+}
+
+/// The program `exe_name` as a shell would run it.
+///
+/// A name with a `/` is taken as it is, made absolute; another one is the first executable file
+/// of that name in the absolute directories of `env_path` (an empty or relative entry would take
+/// it from the working directory). Links are not followed: a program may act by the name it is
+/// run with (systemd-run acts as run0 when run as run0), and the target of a link may be
+/// relative to the link.
 pub fn path_exe_from_env<P: AsRef<Path>>(env_path: &[&str], exe_name: P) -> Option<PathBuf> {
-    env_path.iter().find_map(|dir| {
-        let full_path = Path::new(dir).join(&exe_name);
-        debug!("Checking path: {}", full_path.display());
-        full_path.is_file().then_some(full_path).and_then(|path| {
-            if path.is_symlink() {
-                fs::read_link(path).ok()
-            } else {
-                path.canonicalize().ok()
-            }
-        })
-    })
+    use std::os::unix::ffi::OsStrExt;
+    let name = exe_name.as_ref();
+    if name.as_os_str().as_bytes().contains(&b'/') {
+        return std::path::absolute(name)
+            .ok()
+            .filter(|path| is_executable(path));
+    }
+    env_path
+        .iter()
+        .map(Path::new)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .inspect(|path| debug!("Checking path: {}", path.display()))
+        .find(|path| is_executable(path))
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Function used by serde, must take a reference
@@ -1146,4 +1245,111 @@ pub struct SWorkdirSet {
     pub add: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "del")]
     pub sub: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xtask_util_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn executable(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn test_a_program_keeps_the_name_it_is_found_by() {
+        let dir = temp_dir("path_exe");
+        let (bin, libexec) = (dir.join("bin"), dir.join("libexec"));
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&libexec).unwrap();
+        executable(&bin.join("systemd-run"));
+        symlink("systemd-run", bin.join("run0")).unwrap();
+        executable(&libexec.join("real"));
+        symlink("../libexec/real", bin.join("tool")).unwrap();
+        fs::write(bin.join("data"), "").unwrap();
+        let path = [bin.to_str().unwrap()];
+        // run0 was resolved to its target, "systemd-run", which systemd-run does not run as run0
+        let run0 = path_exe_from_env(&path, "run0").unwrap();
+        assert_eq!(run0, bin.join("run0"));
+        assert!(is_run0_command(&run0));
+        // the target of a link is relative to the link, not to the working directory
+        assert_eq!(path_exe_from_env(&path, "tool"), Some(bin.join("tool")));
+        // a file that cannot be run is not a program
+        assert_eq!(path_exe_from_env(&path, "data"), None);
+        assert_eq!(path_exe_from_env(&path, "systemd-run0"), None);
+        // a path is taken as it is
+        assert_eq!(
+            path_exe_from_env(&[] as &[&str], bin.join("run0")),
+            Some(bin.join("run0"))
+        );
+        assert_eq!(path_exe_from_env(&[] as &[&str], bin.join("missing")), None);
+        // a relative entry of PATH depends on the working directory: it is skipped
+        let cwd = std::env::current_dir().unwrap();
+        let relative = PathBuf::from("../".repeat(cwd.components().count() - 1))
+            .join(bin.strip_prefix("/").unwrap());
+        assert!(relative.join("run0").exists());
+        assert_eq!(
+            path_exe_from_env(&[relative.to_str().unwrap()], "run0"),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_dosr_that_cannot_work_does_not_elevate() {
+        let dir = temp_dir("dosr_unusable");
+        let (dosr, root, policy) = (
+            dir.join("dosr"),
+            dir.join("rootasrole.json"),
+            dir.join("rootasrole.d"),
+        );
+        executable(&dosr);
+        // what the report found: a dosr left without its policy
+        let reason = dosr_unusable(&dosr, &root, &policy).unwrap();
+        assert!(reason.contains("no policy"), "{reason}");
+        fs::create_dir(&policy).unwrap();
+        let reason = dosr_unusable(&dosr, &root, &policy).unwrap();
+        assert!(reason.contains("without"), "{reason}");
+        // with its policy, a dosr without file capabilities fails with Insufficient privileges
+        fs::write(&root, "{}").unwrap();
+        let reason = dosr_unusable(&dosr, &root, &policy).unwrap();
+        assert!(reason.contains("no capabilities"), "{reason}");
+        // a root file may name another policy: only the capabilities decide
+        fs::remove_dir(&policy).unwrap();
+        let reason = dosr_unusable(&dosr, &root, &policy).unwrap();
+        assert!(reason.contains("no capabilities"), "{reason}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_the_programs_that_elevate_after_dosr() {
+        assert_eq!(
+            PRIV_BINS,
+            [
+                "/usr/bin/sudo",
+                "/usr/bin/doas",
+                "/usr/bin/please",
+                "/usr/bin/run0"
+            ]
+        );
+        // whatever this host has, detection names a program that can be run, by its own name
+        if let Some(found) = detect_priv_bin() {
+            assert!(is_executable(&found), "{}", found.display());
+            assert!(
+                found == Path::new(RAR_BIN_PATH).join(SR_DEST)
+                    || PRIV_BINS.contains(&found.to_str().unwrap()),
+                "{}",
+                found.display()
+            );
+        }
+    }
 }
