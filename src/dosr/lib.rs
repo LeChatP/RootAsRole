@@ -565,12 +565,21 @@ fn main_inner() -> Result<(), Failure> {
 /// code of dosr then.
 #[cfg(not(tarpaulin_include))]
 fn stop_before_session(user: &Cred, execcfg: &finder::BestExecSettings, args: &Cli) -> Option<i32> {
+    if !execcfg.score.fully_matching() && execcfg.not_found {
+        eprintln_ignore_io_error!("dosr: {}: command not found", args.cmd_path.display());
+        info!(
+            "User {} tried to execute {}, which is not in the PATH of the task that allows any command",
+            &user.user.name,
+            args.cmd_path.display()
+        );
+        return Some(1);
+    }
     if !execcfg.score.fully_matching() {
         println_ignore_io_error!(
             "You are not allowed to execute this command, this incident will be reported."
         );
         error!(
-            "User {} tried to execute command : {} {:?} without the permission.",
+            "User {} tried to execute command : \"{} {:?}\" without the permission.",
             &user.user.name,
             args.cmd_path.display(),
             args.cmd_args
