@@ -21,7 +21,7 @@ anyhow = { version = "1.0.104", default-features = false }
 clap = { version = "4.5.16", default-features = false, features = ["derive", "std"] }
 serde = { version = "1.0", default-features = false, features=["std", "rc", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 capctl = { version = "0.2.4", default-features = false, features = ["serde", "std"] }
 nix = { version = "0.31", default-features = false, features = ["user","process", "signal", "fs"] } 
 glob = { version = "0.3.1", default-features = false }

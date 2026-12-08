@@ -8,6 +8,8 @@ ROOT_FILE=/etc/security/rootasrole.json
 POLICY_DIR=/etc/security/rootasrole.d
 E2E_POLICY="$POLICY_DIR/e2e.json"
 PLANTED_POLICY="$POLICY_DIR/planted.json"
+# a policy file whose task allows any command, written by command_not_found_is_said
+ANY_POLICY="$POLICY_DIR/any.json"
 TEST_USER=rar-e2e
 TEST_PASSWORD=rar-e2e-password
 UNIT=rar-e2e
@@ -31,6 +33,18 @@ LOG_COMMAND=(journalctl -t dosr -p info)
 # where dosr keeps the cookies of the authentications (RAR_TIMEOUT_STORAGE)
 TIMESTAMP_DIR=/var/run/rar/ts
 FAILED=0
+
+# where the PAM modules are: /usr/lib/<triplet>/security on Debian, /usr/lib/security on Arch,
+# /usr/lib64/security on Fedora
+LIBRARY_DIRS=(/lib /usr/lib /lib64 /usr/lib64)
+
+# the directory of pam_unix.so, where the test modules go; fails when there is none, so that the
+# module is not built in the current directory, where PAM does not look for it
+pam_module_dir() {
+    local unix
+    unix=$(find "${LIBRARY_DIRS[@]}" -name pam_unix.so -path '*security*' 2>/dev/null | head -n 1)
+    [ -n "$unix" ] && dirname "$unix"
+}
 
 # 0: pass, 77: skip, anything else: fail
 check() {
@@ -221,10 +235,11 @@ cleanup() {
     rm -f "/etc/systemd/system/$UNIT.service"
     systemctl daemon-reload
     remove_policy "$PLANTED_POLICY"
+    remove_policy "$ANY_POLICY"
     remove_policy "$E2E_POLICY"
     rm -f "$TTY_SCRIPT" "$NOT_EXECUTABLE"
-    find /lib /usr/lib -name "$ECHO_ON_MODULE" -path '*security*' -delete 2>/dev/null
-    find /lib /usr/lib -name "$MESSAGE_MODULE" -path '*security*' -delete 2>/dev/null
+    find "${LIBRARY_DIRS[@]}" -name "$ECHO_ON_MODULE" -path '*security*' -delete 2>/dev/null
+    find "${LIBRARY_DIRS[@]}" -name "$MESSAGE_MODULE" -path '*security*' -delete 2>/dev/null
     userdel -r "$TEST_USER" 2>/dev/null
 }
 
@@ -723,8 +738,7 @@ pam_rootok_does_not_let_the_caller_in() {
 echo_on_question_is_answered() {
     local dir src out rc=0
     command -v gcc >/dev/null || return 77
-    dir=$(dirname "$(find /lib /usr/lib -name pam_unix.so -path '*security*' 2>/dev/null | head -n 1)")
-    [ -d "$dir" ] || return 77
+    dir=$(pam_module_dir) || return 77
     src=$(mktemp --suffix=.c)
     cat >"$src" <<'EOF'
 #include <security/pam_ext.h>
@@ -764,8 +778,7 @@ EOF
 pam_messages_stay_out_of_the_output() {
     local dir src out err tty_out rc=0
     command -v gcc >/dev/null || return 77
-    dir=$(dirname "$(find /lib /usr/lib -name pam_unix.so -path '*security*' 2>/dev/null | head -n 1)")
-    [ -d "$dir" ] || return 77
+    dir=$(pam_module_dir) || return 77
     src=$(mktemp --suffix=.c)
     cat >"$src" <<'EOF'
 #include <security/pam_ext.h>
@@ -1246,6 +1259,37 @@ missing_group_leaves_the_task_out() {
         sleep 1
     done
     return 1
+}
+
+# a task that allows any command (the default policy) and whose PATH does not have the one typed:
+# dosr says that it is not found. The policy file was skipped before, "Configuration error".
+command_not_found_is_said() {
+    local out code found
+    write_policy "$ANY_POLICY" "$(
+        cat <<EOF
+{
+  "version": "$(installed_version)",
+  "options": { "authentication": "skip" },
+  "roles": [{
+    "name": "e2e-any",
+    "actors": [{ "user": "$TEST_USER" }],
+    "tasks": [{
+      "name": "any",
+      "options": { "path": { "default": "delete", "add": ["/usr/bin"] } },
+      "commands": { "default": "all" }
+    }]
+  }]
+}
+EOF
+    )"
+    out=$(as_user dosr rar-e2e-no-such-command 2>&1)
+    code=$?
+    as_user dosr -r e2e-any true
+    found=$?
+    remove_policy "$ANY_POLICY"
+    [ "$code" -eq 1 ] && [ "$found" -eq 0 ] &&
+        grep -qF 'dosr: rar-e2e-no-such-command: command not found' <<<"$out" &&
+        ! grep -qF 'Configuration error' <<<"$out"
 }
 
 # a top-level alternation is anchored on both sides: ^one|two$ allows one or two alone, no longer
@@ -1849,6 +1893,12 @@ terminal_given_to_the_target() {
     }
 }
 
+# the terminal checks run dosr under script(1)
+if ! command -v script >/dev/null; then
+    echo "e2e.sh needs script, from util-linux (util-linux-script on Fedora)" >&2
+    exit 1
+fi
+
 trap cleanup EXIT
 setup
 check "the installed binaries belong to root, dosr has its capabilities" installed_binaries_belong_to_root
@@ -1901,6 +1951,7 @@ check "dosr -i shows None for a task without capabilities" info_shows_no_capabil
 check "a task that changes the user gives the groups of the target user" groups_of_the_target_user
 check "from: caller keeps the groups of the caller" groups_of_the_caller_with_from
 check "a task whose group does not exist is left out" missing_group_leaves_the_task_out
+check "a command that the PATH of a task allowing any command does not have is not found" command_not_found_is_said
 check "a top-level alternation is anchored on both sides" alternation_is_anchored
 check "the terminal of a command run as another user stays with the caller" terminal_stays_with_the_caller
 check "tty owner target gives the terminal to the user of the command" terminal_given_to_the_target

@@ -113,6 +113,11 @@ pub struct BestExecSettings {
     /// Another task as good as the best one (`role/task`): none of them needs fewer privileges,
     /// so dosr cannot choose and refuses (see [`BestExecSettings::refuse_tie`]).
     tie: Option<String>,
+    #[builder(skip)]
+    /// A task allows any command, but the command is a name that its PATH does not have. Such a
+    /// task is never the best one, it has nothing to run. When no task runs the command, dosr
+    /// says that it is not found, after the authentication, rather than that it is refused.
+    pub not_found: bool,
 }
 
 /// This functions is the main entrace to lookup at the security policy.
@@ -469,14 +474,21 @@ impl BestExecSettings {
 
     /// Keep the better of the best settings of two policy files, or record that their tasks
     /// are as good as each other.
-    fn keep_best(best: &mut Option<Self>, settings: Self) {
+    fn keep_best(best: &mut Option<Self>, mut settings: Self) {
         match best {
             Some(best) if !settings.score.better_fully(&best.score) => {
-                if settings.score.cmp(&best.score) == Ordering::Equal {
+                // tasks that do not fully match run nothing, they are no tie
+                if settings.score.fully_matching()
+                    && settings.score.cmp(&best.score) == Ordering::Equal
+                {
                     best.tie.get_or_insert_with(|| settings.task_name());
                 }
+                best.not_found |= settings.not_found;
             }
-            _ => *best = Some(settings),
+            _ => {
+                settings.not_found |= best.as_ref().is_some_and(|best| best.not_found);
+                *best = Some(settings);
+            }
         }
     }
 
@@ -648,10 +660,9 @@ impl BestExecSettings {
             if commands.default_behavior.is_some_and(|b| b.is_all()) {
                 debug!("default behavior is all");
                 debug!("{}", &cli.cmd_path.display());
-                task_final_path = Some(
-                    resolve_any_command(&cli.cmd_path, &t_env_path_ref)
-                        .ok_or(SrError::ExecutionFailed)?,
-                );
+                // a name that the PATH of the task does not have: the task allows the command
+                // but cannot run it, the other tasks are still evaluated
+                task_final_path = resolve_any_command(&cli.cmd_path, &t_env_path_ref);
                 // any command with any arguments, like a "**" rule
                 task_cmd_min = CmdMin::builder()
                     .matching()
@@ -716,15 +727,23 @@ impl BestExecSettings {
             debug!("task_settings: deny task due to inherited from role or config info hide");
             return Ok(false);
         }
+        // only the `all` default matches without a path: the PATH of the task does not have the
+        // command. It allows the command, so dosr does not refuse it, but there is nothing to run.
+        let Some(final_path) = task_final_path else {
+            debug!(
+                "task_settings: {} is not in the PATH of the task {:?}",
+                cli.cmd_path.display(),
+                data.id
+            );
+            self.not_found = true;
+            return Ok(true);
+        };
         let mut score = data.score(task_cmd_min, temp_opt_stack.calc_security_min());
         score.set_role_score(&held_through);
         Api::notify(ApiEvent::BestTaskSettingsFound(
             cli, data, opt_stack, self, &mut score,
         ))?;
         let task_address = std::ptr::from_ref(data.task).addr();
-        let Some(final_path) = task_final_path else {
-            return Ok(true);
-        };
         let better = score.better_fully(&self.score);
         // as good as the best task, which is fully matching since this one is not better
         let tie = !better
@@ -1812,6 +1831,100 @@ mod tests {
             find(&root, StorageMethod::JSON, "/usr/bin/cat"),
             Err(SrError::PermissionDenied)
         ));
+    }
+
+    #[test]
+    fn test_a_command_that_no_path_has_is_not_found_rather_than_refused() {
+        // a role of the current user whose task allows any command found in `path`
+        let any_command = |task: &str, path: &str| {
+            policy(serde_json::json!([{
+                "name": "r",
+                "actors": [{"type": "user", "id": nix::unistd::getuid().as_raw()}],
+                "tasks": [{
+                    "name": task,
+                    "commands": {"default": "all"},
+                    "options": {"path": {"default": "delete", "add": [path]}}
+                }]
+            }]))
+        };
+        let dir = PolicyDir::new("not-found");
+        let policies = dir.0.join("policies");
+        std::fs::create_dir(&policies).unwrap();
+        set_mode(&policies, 0o700);
+        let root = dir.0.join("rootasrole.json");
+        let settings = root_settings(StorageMethod::JSON, &policies, serde_json::json!([]));
+        write_file(&root, &settings, StorageMethod::JSON, 0o600);
+        write_file(
+            &policies.join("a.json"),
+            &any_command("nowhere", "/nonexistent"),
+            StorageMethod::JSON,
+            0o600,
+        );
+        let decide = |cmd: &str| {
+            let cli = Cli::builder().cmd_path(cmd.to_string()).build();
+            find_best_exec_settings(
+                &cli,
+                &dummy_cred(),
+                &root,
+                &root,
+                StorageMethod::JSON,
+                vec![("A", "B")],
+                &["/usr/bin"],
+            )
+        };
+        // the default policy, GitHub issue 118: the file was skipped, "Configuration error"
+        let settings = decide("ls").expect("the task allows the command");
+        assert!(settings.not_found);
+        assert!(!settings.score.fully_matching());
+        assert!(settings.task.is_none());
+        // a path that does not exist is still the command of the task: its exec fails
+        let settings = decide("/nonexistent/ls").unwrap();
+        assert!(settings.score.fully_matching());
+        assert_eq!(settings.final_path, PathBuf::from("/nonexistent/ls"));
+        // a task that has the command in its PATH runs it
+        write_file(
+            &policies.join("b.json"),
+            &any_command("usr", "/usr/bin"),
+            StorageMethod::JSON,
+            0o600,
+        );
+        let settings = decide("ls").unwrap();
+        assert!(settings.score.fully_matching());
+        assert_eq!(settings.task.as_deref(), Some("usr"));
+        assert_eq!(settings.final_path, PathBuf::from("/usr/bin/ls"));
+        // two files whose tasks run nothing are no tie: both did not find it
+        let settings = decide("rar-no-such-command").unwrap();
+        assert!(settings.not_found);
+        assert!(!settings.score.fully_matching());
+    }
+
+    #[test]
+    fn test_a_task_that_refuses_the_command_does_not_say_it_is_not_found() {
+        // the working directory asked with -D is not allowed by the task
+        let policy = format!(
+            r#"{{"roles":[{{"name":"r","actors":[{{"type":"user","id":{}}}],"tasks":[{{"name":"t","commands":{{"default":"all"}},"options":{{"workdir":{{"default":"none","add":["/var"]}}}}}}]}}]}}"#,
+            nix::unistd::getuid()
+        );
+        let cli = Cli::builder()
+            .cmd_path("rar-no-such-command".to_string())
+            .opt_filter(
+                FilterMatcher::builder()
+                    .workdir("/root".to_string())
+                    .build(),
+            )
+            .build();
+        let cred = dummy_cred();
+        let data = super::de::ConfigFinderDeserializer {
+            cli: &cli,
+            cred: &cred,
+        }
+        .deserialize(&mut serde_json::Deserializer::from_str(&policy))
+        .expect("valid policy");
+        assert_eq!(
+            BestExecSettings::retrieve_settings(&cli, &cred, &data, [("A", "B")], &["/usr/bin"])
+                .unwrap_err(),
+            SrError::PermissionDenied
+        );
     }
 
     #[test]

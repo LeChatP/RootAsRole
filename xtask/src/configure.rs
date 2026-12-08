@@ -40,14 +40,73 @@ impl ConfigState {
     }
 }
 
+/// What is at the two paths of the policy: the root file, which tells how to read the policy,
+/// and the policy directory (or file) of the build. A former installation may have left one
+/// without the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyFiles {
+    /// Neither: configure deploys the default policy.
+    Missing,
+    /// Both, or the root file when it is the policy too.
+    Present,
+    /// The root file without the policy of the build: dosr reads the policy that the root file
+    /// names, there is none if it names no other one.
+    RootOnly,
+    /// The policy without the root file: dosr cannot read it, every command fails.
+    PolicyOnly,
+}
+
+/// Whether something is at `path`: a link, even dangling, is something, and so is a path that
+/// cannot be looked at.
+fn is_there(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+#[must_use]
+pub fn policy_files(root: &Path, policy: &Path) -> PolicyFiles {
+    let root_there = is_there(root);
+    let policy_there = root == policy || is_there(policy);
+    match (root_there, policy_there) {
+        (false, false) => PolicyFiles::Missing,
+        (true, true) => PolicyFiles::Present,
+        (true, false) => PolicyFiles::RootOnly,
+        (false, true) => PolicyFiles::PolicyOnly,
+    }
+}
+
+/// Why dosr fails when the policy is there without the root file, and what to do.
+#[must_use]
+pub fn policy_without_root_file(root: &Path, policy: &Path) -> String {
+    format!(
+        "{} is there without {}, which tells dosr how to read it (a former uninstall left it): every command of dosr fails. Restore {}, or remove both with `cargo xtask uninstall --apply -c sr` and install again to deploy the default policy",
+        policy.display(),
+        root.display(),
+        root.display()
+    )
+}
+
 pub fn deploy_config_file() -> Result<ConfigState, anyhow::Error> {
     let cfg_path = Path::new(RAR_CFG_PATH);
     let data_path = Path::new(RAR_CFG_DATA_PATH);
 
-    // 1. Simple existence check to prevent overwriting
-    if cfg_path.exists() || (RAR_CFG_PATH != RAR_CFG_DATA_PATH && data_path.exists()) {
-        info!("Config file(s) already exist, skipping default deployment.");
-        return Ok(ConfigState::Modified);
+    // 1. Never deploy over a policy, nor beside one that is left without its root file
+    match policy_files(cfg_path, data_path) {
+        PolicyFiles::Missing => {}
+        PolicyFiles::Present => {
+            info!("Config file(s) already exist, skipping default deployment.");
+            return Ok(ConfigState::Modified);
+        }
+        PolicyFiles::RootOnly => {
+            warn!(
+                "{RAR_CFG_PATH} is there without {RAR_CFG_DATA_PATH}: dosr reads the policy that it names, and none if it names no other one (`chsr upgrade --check` lists the policy files)"
+            );
+            return Ok(ConfigState::Modified);
+        }
+        PolicyFiles::PolicyOnly => {
+            return Err(anyhow::anyhow!(policy_without_root_file(
+                cfg_path, data_path
+            )));
+        }
     }
 
     info!("Config files do not exist, deploying default configuration...");
@@ -357,9 +416,15 @@ pub const PAM_CONFIGS: &[&str] = &[
 
 /// The PAM services that an older installer deployed. The Debian one included `common-session`,
 /// whose modules for interactive logins (`pam_systemd`, `pam_wtmpdb`) fail at each run, since dosr
-/// runs PAM as the caller; sudo includes `common-session-noninteractive`.
-const PREVIOUS_PAM_CONFIGS: &[&str] =
-    &["#%PAM-1.0\n@include common-auth\n@include common-account\n@include common-session\n"];
+/// runs PAM as the caller; sudo includes `common-session-noninteractive`. The Red Hat one included
+/// the session stack of `system-auth`, whose `pam_systemd` asks logind for a session at each run
+/// and is refused (`CreateSession failed: PermissionDenied`); the session stack is now the one of
+/// Fedora's `runuser`.
+pub const PREVIOUS_PAM_CONFIGS: &[&str] = &[
+    "#%PAM-1.0\n@include common-auth\n@include common-account\n@include common-session\n",
+    "#%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth\n\
+     password   include      system-auth\nsession    include      system-auth\n",
+];
 
 /// Whether `content` is a PAM service that the installer deploys, or that an older one deployed:
 /// the administrator did not change it.
@@ -512,6 +577,64 @@ mod tests {
         assert!(!is_deployed_pam_config(&format!(
             "{debian}session required pam_limits.so\n"
         )));
+    }
+
+    #[test]
+    fn test_red_hat_service_opens_no_login_session() {
+        // the session stack of system-auth has pam_systemd: the one of runuser has not
+        let red_hat = pam_config(&OsTarget::Fedora);
+        assert_eq!(red_hat, pam_config(&OsTarget::RedHat));
+        let session: Vec<Vec<&str>> = red_hat
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .filter(|words| words.first() == Some(&"session"))
+            .collect();
+        assert!(!session.is_empty());
+        assert!(!session.iter().any(|words| words.contains(&"include")
+            || words.contains(&"substack")
+            || words.iter().any(|w| w.starts_with("pam_systemd"))));
+        assert!(
+            session
+                .iter()
+                .any(|words| words[1..] == ["required", "pam_unix.so"])
+        );
+        // the authentication and the account are still those of the system
+        for stack in ["auth", "account"] {
+            assert!(red_hat.lines().any(|l| {
+                l.split_whitespace().collect::<Vec<_>>() == [stack, "include", "system-auth"]
+            }));
+        }
+        // the service that 4.3.1 deployed is replaced, and removed by uninstall
+        assert!(PREVIOUS_PAM_CONFIGS.contains(
+            &"#%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth\n\
+              password   include      system-auth\nsession    include      system-auth\n"
+        ));
+    }
+
+    #[test]
+    fn test_what_a_former_installation_left_of_the_policy() {
+        let dir = std::env::temp_dir().join(format!("xtask_policy_files_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("rootasrole.json");
+        let policy = dir.join("rootasrole.d");
+        assert_eq!(policy_files(&root, &policy), PolicyFiles::Missing);
+        // what `uninstall -c` left before: the policy directory without the root file
+        fs::create_dir(&policy).unwrap();
+        assert_eq!(policy_files(&root, &policy), PolicyFiles::PolicyOnly);
+        fs::write(&root, "{}").unwrap();
+        assert_eq!(policy_files(&root, &policy), PolicyFiles::Present);
+        fs::remove_dir(&policy).unwrap();
+        assert_eq!(policy_files(&root, &policy), PolicyFiles::RootOnly);
+        // a root file that is the policy too
+        assert_eq!(policy_files(&root, &root), PolicyFiles::Present);
+        // a dangling link is something: nothing is deployed through it
+        fs::remove_file(&root).unwrap();
+        std::os::unix::fs::symlink(dir.join("nowhere"), &root).unwrap();
+        assert_eq!(policy_files(&root, &policy), PolicyFiles::RootOnly);
+        let message = policy_without_root_file(&root, &policy);
+        assert!(message.contains("uninstall --apply -c"), "{message}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

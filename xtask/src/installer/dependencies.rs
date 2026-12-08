@@ -2,7 +2,9 @@
 //! command that installs the missing ones, it does not install them: like Rust, they are left
 //! to the administrator.
 
-use std::{borrow::Cow, collections::HashMap, fmt, io, process::Command, sync::OnceLock};
+use std::{
+    borrow::Cow, collections::HashMap, fmt, io, path::Path, process::Command, sync::OnceLock,
+};
 
 use anyhow::{Context, anyhow};
 use log::warn;
@@ -128,6 +130,37 @@ impl PackageQuery {
                     .split(|&byte| byte == b'\n')
                     .any(|line| line == b"installed")))
     }
+
+    /// The package that owns `path`, if one does. The queries change nothing.
+    fn owner_of(self, path: &Path) -> io::Result<Option<String>> {
+        let output = match self {
+            Self::Dpkg => Command::new("dpkg-query").arg("-S").arg(path).output()?,
+            Self::Rpm => Command::new("rpm")
+                .args(["-qf", "--queryformat", "%{NAME}\\n"])
+                .arg(path)
+                .output()?,
+            Self::Pacman => Command::new("pacman").arg("-Qqo").arg(path).output()?,
+        };
+        // a path that no package owns makes the query fail
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(self.owner_from_output(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    /// The package named by the output of a successful [`Self::owner_of`] query.
+    fn owner_from_output(self, stdout: &str) -> Option<String> {
+        let owner = match self {
+            // "package[, package...]: path", after the lines of the diversions
+            Self::Dpkg => stdout
+                .lines()
+                .filter(|line| !line.starts_with("diversion by "))
+                .find_map(|line| line.split_once(": ").map(|(packages, _)| packages)),
+            Self::Rpm | Self::Pacman => stdout.lines().next(),
+        }?;
+        let owner = owner.trim();
+        (!owner.is_empty()).then(|| owner.to_string())
+    }
 }
 
 fn dependencies_manifest() -> Result<&'static DependenciesManifest<'static>, anyhow::Error> {
@@ -245,6 +278,18 @@ pub fn missing_optional(os: &OsTarget) -> Result<Vec<(String, String)>, anyhow::
         .filter(|optional| !util::command_exists(&optional.command))
         .map(|optional| (optional.package.to_string(), optional.purpose.to_string()))
         .collect())
+}
+
+/// The package of `os` that owns `path`: the package manager installed it, and removes it.
+///
+/// # Errors
+/// When the OS is not in the manifest, or its package database cannot be queried.
+pub fn package_owner(os: &OsTarget, path: &Path) -> Result<Option<String>, anyhow::Error> {
+    let target = resolve_target(dependencies_manifest()?, os)?;
+    target
+        .query
+        .owner_of(path)
+        .with_context(|| format!("Cannot query the packages of {os}"))
 }
 
 /// What is not built without the optional `package`, and the command that installs it.
@@ -392,6 +437,44 @@ mod tests {
     }
 
     #[test]
+    fn test_the_owner_of_a_path_is_read_from_the_query() {
+        let dpkg = "diversion by dash from: /bin/sh\nrootasrole: /usr/bin/dosr\n";
+        assert_eq!(
+            PackageQuery::Dpkg.owner_from_output(dpkg).as_deref(),
+            Some("rootasrole")
+        );
+        assert_eq!(
+            PackageQuery::Dpkg
+                .owner_from_output("man-db, rootasrole: /usr/share/man\n")
+                .as_deref(),
+            Some("man-db, rootasrole")
+        );
+        assert_eq!(
+            PackageQuery::Rpm.owner_from_output("dosr\n").as_deref(),
+            Some("dosr")
+        );
+        assert_eq!(
+            PackageQuery::Pacman.owner_from_output("dosr\n").as_deref(),
+            Some("dosr")
+        );
+        for query in [PackageQuery::Dpkg, PackageQuery::Rpm, PackageQuery::Pacman] {
+            assert_eq!(query.owner_from_output(""), None, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_path_of_no_package_has_no_owner() {
+        let path = Path::new("/rar-no-such-directory/dosr");
+        for query in [PackageQuery::Dpkg, PackageQuery::Rpm, PackageQuery::Pacman] {
+            match query.owner_of(path) {
+                Ok(owner) => assert_eq!(owner, None, "{query:?}"),
+                // not the package manager of this system
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound, "{query:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn test_the_package_manager_of_this_system_is_installed() {
         // the query of another system may be installed as a tool, without a package database
         let Ok(os) = util::get_os(None) else {
@@ -404,6 +487,14 @@ mod tests {
             PackageQuery::Pacman => "pacman",
         };
         assert!(target.query.is_installed(itself).unwrap(), "{os}");
+        // its own command belongs to its package, under /usr/bin on every supported system
+        let command = if itself == "dpkg" {
+            "dpkg-query"
+        } else {
+            itself
+        };
+        let owner = package_owner(&os, &Path::new("/usr/bin").join(command)).unwrap();
+        assert!(owner.is_some_and(|owner| owner.contains(itself)), "{os}");
     }
 
     #[test]

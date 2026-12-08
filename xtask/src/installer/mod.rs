@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::{collections::VecDeque, fmt::Display};
 
 use clap::{Parser, ValueEnum};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use jiff::civil::Date;
 use semver::Version;
 
@@ -21,13 +21,38 @@ use crate::util::path_exe_from_env;
 use crate::{
     configure,
     util::{
-        OsTarget, PAM_CONFIG_SERVICE, RAR_CFG_DATA_PATH, RAR_CFG_PATH, detect_priv_bin, get_os,
-        is_dry_run,
+        OsTarget, PAM_CONFIG_SERVICE, PRIV_BINS, RAR_CFG_DATA_PATH, RAR_CFG_PATH, detect_priv_bin,
+        get_os, is_dry_run,
     },
 };
 pub const RAR_BIN_PATH: &str = env!("RAR_BIN_PATH");
 pub const SR_DEST: &str = "dosr";
 pub const CHSR_DEST: &str = "chsr";
+/// Where install puts the manual pages.
+pub const MAN_DIR: &str = "/usr/share/man";
+/// The manual pages that build writes in `target/man/`, compressed with gzip, from their source;
+/// install copies them into [`MAN_DIR`] (see [`install::man_page_dest`]).
+pub const MAN_PAGES: &[(&str, &str)] = &[
+    ("resources/man/en_US.md", "dosr.8"),
+    ("resources/man/fr_FR.md", "fr/dosr.8"),
+];
+
+/// The files that install puts in place, besides the PAM service and the policy: the binaries,
+/// and the manual pages when they were built. Uninstall removes them from this list, so that it
+/// removes what install put, where install put it.
+#[must_use]
+pub fn installed_files() -> Vec<PathBuf> {
+    let mut files = vec![
+        Path::new(RAR_BIN_PATH).join(SR_DEST),
+        Path::new(RAR_BIN_PATH).join(CHSR_DEST),
+    ];
+    files.extend(
+        MAN_PAGES
+            .iter()
+            .filter_map(|(_, page)| install::man_page_dest(Path::new(&format!("{page}.gz")))),
+    );
+    files
+}
 
 #[derive(Debug, Parser, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -218,8 +243,10 @@ fn parse_date(y: &str, m: &str, d: &str) -> Result<Date, anyhow::Error> {
 
     let date = Date::new(y, m, d).map_err(|e| anyhow!("Invalid date: {e}"))?;
 
-    // Compare against today's date in UTC (or local using Zoned::now().date())
-    let today_utc = Zoned::now().with_time_zone(jiff::tz::TimeZone::UTC).date();
+    // Compare against today's date in UTC (or local using ZonedDateTime::now().date())
+    let today_utc = ZonedDateTime::now()
+        .with_time_zone(jiff::tz::TimeZone::UTC)
+        .date();
     if date > today_utc {
         return Err(anyhow!("Date cannot be in the future"));
     }
@@ -286,6 +313,23 @@ pub fn configure(os: Option<OsTarget>) -> Result<(), anyhow::Error> {
     configure::configure(os)
 }
 
+/// The program named with `-p`, as found in the directories of `path` (a `PATH` value), or by its
+/// path. A name that is not found is an error: the installer never elevates through another
+/// program than the one asked for.
+fn resolve_priv_bin(path: &str, name: &Path) -> Result<PathBuf, anyhow::Error> {
+    path_exe_from_env(&path.split(':').collect::<Vec<_>>(), name).ok_or_else(|| {
+        anyhow!(
+            "{}, given with -p, is not an executable file{}",
+            name.display(),
+            if name.as_os_str().as_encoded_bytes().contains(&b'/') {
+                String::new()
+            } else {
+                " found in PATH".into()
+            }
+        )
+    })
+}
+
 /// What the privileged part of `install` would change, for a dry run: these steps change the
 /// system without a command that a dry run could print.
 fn install_plan(opts: &InstallOptions, priv_bin: Option<&Path>) -> Vec<String> {
@@ -303,7 +347,12 @@ fn install_plan(opts: &InstallOptions, priv_bin: Option<&Path>) -> Vec<String> {
                 .map(Path::to_path_buf)
                 .or_else(detect_priv_bin)
                 .map_or_else(
-                    || "stop: no privilege escalation (dosr, sudo, doas, please) was found".into(),
+                    || {
+                        format!(
+                            "stop: no privilege escalation ({SR_DEST}, {}) was found",
+                            PRIV_BINS.join(", ")
+                        )
+                    },
                     |priv_bin| {
                         format!(
                             "run {} {exe} install --nested-install, to do the rest with privileges",
@@ -329,21 +378,21 @@ fn install_plan(opts: &InstallOptions, priv_bin: Option<&Path>) -> Vec<String> {
 
 pub fn install(opts: &InstallOptions) -> Result<(), anyhow::Error> {
     let os = get_os(opts.os.as_ref())?;
+    // the program asked for is checked before the build; another one is only looked for when
+    // the installer elevates
     let priv_bin = opts
         .build_opts
         .priv_bin
-        .clone()
-        .or_else(detect_priv_bin)
-        .and_then(|bin| {
-            path_exe_from_env(
+        .as_deref()
+        .map(|name| {
+            resolve_priv_bin(
                 &std::env::var_os("PATH")
                     .unwrap_or_default()
-                    .to_string_lossy()
-                    .split(':')
-                    .collect::<Vec<_>>(),
-                bin,
+                    .to_string_lossy(),
+                name,
             )
-        });
+        })
+        .transpose()?;
     if opts.install_dependencies {
         warn!(
             "-i is deprecated and does nothing: xtask checks the packages, install the missing ones yourself"
@@ -393,9 +442,11 @@ pub fn build(opts: &BuildOptions) -> Result<(), anyhow::Error> {
 fn uninstall_plan(opts: &UninstallOptions) -> Vec<String> {
     let mut plan = Vec::new();
     if opts.kind.is_all() || opts.kind.is_sr() {
-        plan.push(format!(
-            "remove {RAR_BIN_PATH}/{SR_DEST} and {RAR_BIN_PATH}/{CHSR_DEST}"
-        ));
+        plan.extend(
+            installed_files()
+                .iter()
+                .map(|file| format!("remove {}", file.display())),
+        );
         plan.push(if opts.clean_config {
             format!("remove /etc/pam.d/{PAM_CONFIG_SERVICE}")
         } else {
@@ -403,9 +454,10 @@ fn uninstall_plan(opts: &UninstallOptions) -> Vec<String> {
         });
         if opts.clean_config {
             plan.push(format!(
-                "remove the immutable flag of {RAR_CFG_PATH} and {RAR_CFG_DATA_PATH}, and remove {RAR_CFG_PATH}"
+                "remove the immutable flags of {RAR_CFG_PATH} and {RAR_CFG_DATA_PATH}, then remove them"
             ));
         }
+        plan.push("leave the files that a package owns to its package manager".into());
     }
     plan
 }
@@ -451,5 +503,62 @@ mod tests {
             "{plan}"
         );
         assert!(!plan.contains(RAR_CFG_PATH), "{plan}");
+        let plan = uninstall_plan(&UninstallOptions {
+            clean_config: true,
+            apply: true,
+            kind: UninstallKind::All,
+        })
+        .join("\n");
+        assert!(plan.contains(RAR_CFG_PATH), "{plan}");
+        assert!(plan.contains(RAR_CFG_DATA_PATH), "{plan}");
+    }
+
+    #[test]
+    fn test_a_privilege_program_that_is_not_found_stops_the_installation() {
+        // it fell back to the detection, which took a dosr without policy
+        let error = resolve_priv_bin("/usr/bin:/bin", Path::new("systemd-run0"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("systemd-run0") && error.contains("PATH"),
+            "{error}"
+        );
+        let error = resolve_priv_bin("/usr/bin", Path::new("/nowhere/sudo"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("/nowhere/sudo") && !error.contains("PATH"),
+            "{error}"
+        );
+        assert_eq!(
+            resolve_priv_bin("/rar-nowhere:/bin:/usr/bin", Path::new("sh")).unwrap(),
+            PathBuf::from("/bin/sh")
+        );
+    }
+
+    #[test]
+    fn test_uninstall_removes_what_install_put_where_install_put_it() {
+        let files = installed_files();
+        // uninstall removed the relative paths "dosr" and "chsr", in the working directory
+        for file in &files {
+            assert!(file.is_absolute(), "{}", file.display());
+        }
+        for expected in [
+            Path::new(RAR_BIN_PATH).join(SR_DEST),
+            Path::new(RAR_BIN_PATH).join(CHSR_DEST),
+            PathBuf::from("/usr/share/man/man8/dosr.8.gz"),
+            PathBuf::from("/usr/share/man/fr/man8/dosr.8.gz"),
+        ] {
+            assert!(files.contains(&expected), "{}", expected.display());
+        }
+        // the pages are copied from the paths that build writes, relative to target/man
+        assert_eq!(
+            install::man_page_dest(Path::new("dosr.8.gz")),
+            Some(PathBuf::from("/usr/share/man/man8/dosr.8.gz"))
+        );
+        assert_eq!(
+            install::man_page_dest(Path::new("fr/dosr.8.gz")),
+            Some(PathBuf::from("/usr/share/man/fr/man8/dosr.8.gz"))
+        );
     }
 }

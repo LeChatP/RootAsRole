@@ -684,11 +684,21 @@ pub fn check_others_permissions(path: &Path, file: &File) -> io::Result<()> {
     }
     if mode & OTHERS_READ != 0 {
         warn!(
-            "{} is readable by other users, consider `chmod o-r` on it",
-            path.display()
+            "{} is readable by other users, consider `{}`",
+            path.display(),
+            hide_from_others(path, is_immutable(file).unwrap_or(false))
         );
     }
     Ok(())
+}
+
+fn hide_from_others(path: &Path, immutable: bool) -> String {
+    let path = path.display();
+    if immutable {
+        format!("chattr -i {path} && chmod o-r {path} && chattr +i {path}")
+    } else {
+        format!("chmod o-r {path}")
+    }
 }
 
 /// Refuse a policy file without the immutable flag, when the policy is declared immutable.
@@ -1239,6 +1249,20 @@ mod test {
         );
         set_mode(&dir, 0o755);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_the_hint_for_a_readable_file_lifts_its_immutable_flag() {
+        let path = Path::new("/etc/security/rootasrole.json");
+        assert_eq!(
+            hide_from_others(path, false),
+            "chmod o-r /etc/security/rootasrole.json"
+        );
+        // chmod fails on an immutable file
+        assert_eq!(
+            hide_from_others(path, true),
+            "chattr -i /etc/security/rootasrole.json && chmod o-r /etc/security/rootasrole.json && chattr +i /etc/security/rootasrole.json"
+        );
     }
 
     #[test]

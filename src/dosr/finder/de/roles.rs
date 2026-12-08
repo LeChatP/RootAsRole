@@ -332,7 +332,7 @@ mod test {
 
     #[test]
     fn test_a_failed_lookup_never_matches_and_is_reported() {
-        let cred = Cred::builder()
+        let mut cred = Cred::builder()
             .curdir()
             .unwrap()
             .groups()
@@ -340,6 +340,9 @@ mod test {
             .user()
             .unwrap()
             .build();
+        // the groups of the caller come from getgroups(2), which may not hold the primary group
+        // (a build user without supplementary groups): the caller is given the group checked
+        cred.groups = vec![rootasrole_core::util::Either::Right(getgid())];
         let failing = ActorLookup {
             user: failing_user_lookup,
             group: failing_group_lookup,
