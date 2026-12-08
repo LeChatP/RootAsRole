@@ -804,7 +804,7 @@ mod tests {
         // an empty policy directory
         write(
             &root,
-            r#"{"version": "4.3.1", "storage": {"method": "json"}}"#,
+            r#"{"version": "4.3.2", "storage": {"method": "json"}}"#,
             0o600,
         );
         assert!(check(true).has(Level::Problem, "holds no policy file"));
@@ -815,7 +815,7 @@ mod tests {
         assert!(!findings.has(Level::Problem, "immutable flag"));
         write(
             &root,
-            r#"{"version": "4.3.1", "storage": {"method": "json", "settings": {"immutable": true}}}"#,
+            r#"{"version": "4.3.2", "storage": {"method": "json", "settings": {"immutable": true}}}"#,
             0o644,
         );
         let findings = check(true);
@@ -831,7 +831,7 @@ mod tests {
         write(
             &root,
             &format!(
-                r#"{{"version": "4.3.1", "storage": {{"settings": {{"path": "{}"}}}}}}"#,
+                r#"{{"version": "4.3.2", "storage": {{"settings": {{"path": "{}"}}}}}}"#,
                 dir.join("elsewhere.d").display()
             ),
             0o600,
