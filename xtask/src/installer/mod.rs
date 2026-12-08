@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::{collections::VecDeque, fmt::Display};
 
 use clap::{Parser, ValueEnum};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use jiff::civil::Date;
 use semver::Version;
 
@@ -243,8 +243,10 @@ fn parse_date(y: &str, m: &str, d: &str) -> Result<Date, anyhow::Error> {
 
     let date = Date::new(y, m, d).map_err(|e| anyhow!("Invalid date: {e}"))?;
 
-    // Compare against today's date in UTC (or local using Zoned::now().date())
-    let today_utc = Zoned::now().with_time_zone(jiff::tz::TimeZone::UTC).date();
+    // Compare against today's date in UTC (or local using ZonedDateTime::now().date())
+    let today_utc = ZonedDateTime::now()
+        .with_time_zone(jiff::tz::TimeZone::UTC)
+        .date();
     if date > today_utc {
         return Err(anyhow!("Date cannot be in the future"));
     }
