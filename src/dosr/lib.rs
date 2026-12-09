@@ -65,11 +65,11 @@ use log::{debug, error, info};
 use pam::PAM_PROMPT;
 use rootasrole_core::{eprintln_ignore_io_error, print_ignore_io_error, println_ignore_io_error};
 use std::ffi::{CString, OsString};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::{io, process::Command};
 
-use crate::pre_exec::{PRE_EXEC_ORCHESTRATOR, Workdir, configure_pre_exec};
+use crate::pre_exec::{FileId, PRE_EXEC_ORCHESTRATOR, Workdir, configure_pre_exec, file_id};
 use rootasrole_core::util::{BOLD, RST, UNDERLINE, drop_effective};
 
 use crate::error::Failure;
@@ -588,19 +588,22 @@ fn main_inner() -> Result<(), Failure> {
 /// They are paths of the policy, read with `CAP_DAC_READ_SEARCH`, else `CAP_DAC_OVERRIDE`, when
 /// dosr cannot read them as the caller. A directory that does not exist excludes nothing. One
 /// that cannot be read refuses the command: dosr could not tell it from the directory entered.
-fn excluded_directories(dirs: &[PathBuf]) -> Result<Vec<(libc::dev_t, libc::ino_t)>, Failure> {
-    let stat = |dir: &PathBuf| nix::sys::stat::stat(dir).map_err(io::Error::from);
+fn excluded_directories(dirs: &[PathBuf]) -> Result<Vec<FileId>, Failure> {
     let mut excluded = Vec::with_capacity(dirs.len());
     for dir in dirs {
-        let found = stat(dir).or_else(|e| {
-            if e.kind() != io::ErrorKind::PermissionDenied {
-                return Err(e);
-            }
-            with_privileges(&[Cap::DAC_READ_SEARCH], || stat(dir))
-                .or_else(|_| with_privileges(&[Cap::DAC_OVERRIDE], || stat(dir)))
-        });
+        let found = CString::new(dir.as_os_str().as_bytes())
+            .map_err(io::Error::from)
+            .and_then(|path| {
+                file_id(&path).or_else(|e| {
+                    if e.kind() != io::ErrorKind::PermissionDenied {
+                        return Err(e);
+                    }
+                    with_privileges(&[Cap::DAC_READ_SEARCH], || file_id(&path))
+                        .or_else(|_| with_privileges(&[Cap::DAC_OVERRIDE], || file_id(&path)))
+                })
+            });
         match found {
-            Ok(found) => excluded.push((found.st_dev, found.st_ino)),
+            Ok(found) => excluded.push(found),
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
                     || e.raw_os_error() == Some(libc::ENOTDIR) =>

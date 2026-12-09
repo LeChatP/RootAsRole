@@ -1,4 +1,8 @@
-use std::{cell::RefCell, ffi::CString, io};
+use std::{
+    cell::RefCell,
+    ffi::{CStr, CString},
+    io,
+};
 
 use capctl::Cap;
 use nix::sys::{
@@ -30,7 +34,37 @@ pub struct Workdir {
     pub path: Option<CString>,
     /// The device and inode of the directories where the command may not start (the `sub` list
     /// of the task), when the user chooses the directory: whatever name reaches them.
-    pub excluded: Vec<(libc::dev_t, libc::ino_t)>,
+    pub excluded: Vec<FileId>,
+}
+
+/// A file, by its device and inode.
+pub type FileId = (u64, u64);
+
+/// The device and inode of `path`, from the current directory. An empty path names no file.
+pub fn file_id(path: &CStr) -> io::Result<FileId> {
+    file_id_at(path, 0)
+}
+
+/// The device and inode of the current directory itself: no name is looked up, and no
+/// permission is needed.
+fn current_dir_id() -> io::Result<FileId> {
+    file_id_at(c"", libc::AT_EMPTY_PATH)
+}
+
+/// fstatat(2) from the current directory, with `flags`, in its large-file version: on a 32-bit
+/// target, the other one has a 32-bit inode, and fails with EOVERFLOW on an inode number above
+/// 2^32, which XFS, NFS or btrfs can give. It only calls fstatat(2), so the child can call it
+/// before the exec.
+fn file_id_at(path: &CStr, flags: libc::c_int) -> io::Result<FileId> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat64>::uninit();
+    // SAFETY: `path` is a C string, and `stat` is valid for writes
+    let res = unsafe { libc::fstatat64(libc::AT_FDCWD, path.as_ptr(), stat.as_mut_ptr(), flags) };
+    if res != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat64 succeeded, so it filled `stat`
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.st_dev, stat.st_ino))
 }
 
 thread_local! {
@@ -135,25 +169,8 @@ pub unsafe fn set_workdir_step(_: PreExecContext) -> io::Result<()> {
 
 /// Whether the current directory is none of `excluded`, compared by device and inode. A
 /// directory that cannot be identified is not allowed.
-fn current_dir_is_none_of(excluded: &[(libc::dev_t, libc::ino_t)]) -> bool {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: the path is an empty C string, and `stat` is valid for writes. With AT_EMPTY_PATH,
-    // fstatat(2) reads the current directory itself: no name is looked up, no permission is
-    // needed, and it is async-signal-safe.
-    let res = unsafe {
-        libc::fstatat(
-            libc::AT_FDCWD,
-            c"".as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_EMPTY_PATH,
-        )
-    };
-    if res != 0 {
-        return false;
-    }
-    // SAFETY: fstatat succeeded, so it filled `stat`
-    let stat = unsafe { stat.assume_init() };
-    !excluded.contains(&(stat.st_dev, stat.st_ino))
+fn current_dir_is_none_of(excluded: &[FileId]) -> bool {
+    current_dir_id().is_ok_and(|dir| !excluded.contains(&dir))
 }
 
 /// Write `message` and a newline on the error output, and end the child before the exec, with
@@ -307,7 +324,7 @@ mod tests {
             },
         );
         let mut command = std::process::Command::new("/usr/bin/true");
-        // SAFETY: the step only calls chdir, fstatat, write and _exit in the child
+        // SAFETY: the step only calls chdir, fstatat64, write and _exit in the child
         unsafe {
             command.pre_exec(|| set_workdir_step(PreExecContext::empty()));
         }
@@ -351,5 +368,20 @@ mod tests {
         assert_eq!(true_excluding(None, &[&current]), refused);
         assert_eq!(true_excluding(None, &[&excluded]), (Some(0), String::new()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // the policy can hold an empty name: it excludes no directory, not the current one; and the
+    // identity of a directory is the one that std gives, with the 64-bit inode
+    #[test]
+    fn file_ids_are_those_of_std_and_an_empty_name_has_none() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            file_id(c"").map_err(|e| e.kind()),
+            Err(io::ErrorKind::NotFound)
+        );
+        let current = std::fs::metadata(".").unwrap();
+        assert_eq!(current_dir_id().unwrap(), (current.dev(), current.ino()));
+        let root = std::fs::metadata("/").unwrap();
+        assert_eq!(file_id(c"/").unwrap(), (root.dev(), root.ino()));
     }
 }
