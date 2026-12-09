@@ -156,8 +156,9 @@ pub struct Cred {
     pub tty: Option<dev_t>,
     #[builder(default = nix::unistd::getppid(), into)]
     pub ppid: Pid,
+    /// The current directory of the caller: none when it was removed, getcwd(3) fails then.
     #[builder(with = || -> Result<_, std::io::Error> { std::env::current_dir() })]
-    pub curdir: PathBuf,
+    pub curdir: Option<PathBuf>,
 }
 
 /// Where the policy is. CBOR writes `immutable` and `path` under one character, like

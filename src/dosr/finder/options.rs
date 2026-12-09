@@ -576,6 +576,14 @@ impl<'c, 'a> BorrowedOptStack<'c, 'a> {
     pub fn calc_workdir(&self) -> Option<PathBuf> {
         self.get_workdir_temp().fallback.map(PathBuf::from)
     }
+    /// The directories of the `sub` list, where the user may not run the command.
+    pub fn calc_excluded_workdirs(&self) -> Vec<PathBuf> {
+        self.get_workdir_temp()
+            .sub
+            .iter()
+            .map(PathBuf::from)
+            .collect()
+    }
     /// The workdir options of the stack, resolved by rootasrole-core (`database::workdir`).
     pub fn get_workdir_temp(&self) -> ResolvedWorkdir<'c> {
         let mut workdir: ResolvedWorkdir<'c> = ResolvedWorkdir::defaults();

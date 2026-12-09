@@ -3,6 +3,8 @@
 //! The workdir options of the default, global, role and task levels are merged into one set of
 //! lists ([`ResolvedWorkdir`]), with the same inheritance rule as the env and path lists.
 
+use std::path::Path;
+
 use indexmap::IndexSet;
 
 use crate::{
@@ -62,9 +64,19 @@ impl<'a> ResolvedWorkdir<'a> {
     /// Whether the command may run in `workdir`: in allowlist mode (`none`) only the directories
     /// of the `add` list, in blacklist mode (`all`) every directory, never those of the `sub`
     /// list. No level deciding the behavior refuses every directory.
+    ///
+    /// A directory of the `sub` list is also refused under another spelling of its path
+    /// (`/root/`, `//root`, `/root/.`). This compares names only: `..`, symbolic links and bind
+    /// mounts reach it under other names, so dosr also compares the directory that the command
+    /// enters with those of the `sub` list (device and inode). The `add` list takes the exact
+    /// spelling: another one is refused.
     #[must_use]
     pub fn allows(&self, workdir: &str) -> bool {
-        let removed = self.sub.contains(workdir);
+        let workdir_path = Path::new(workdir);
+        let removed = self
+            .sub
+            .iter()
+            .any(|dir| Path::new(dir).components().eq(workdir_path.components()));
         match self.behavior {
             WorkdirBehavior::Allowlist => self.add.contains(workdir) && !removed,
             WorkdirBehavior::Blacklist => !removed,
@@ -168,6 +180,40 @@ mod tests {
             },
         ];
         assert_eq!(resolved(&levels), (true, false, Some("/srv".to_string())));
+    }
+
+    // a name of the sub list under another spelling is the same directory; `..` is left to the
+    // check of the directory entered, a name cannot tell where it leads
+    #[test]
+    fn test_sub_list_refuses_other_spellings_of_its_directories() {
+        let workdir = ResolvedWorkdir {
+            behavior: WorkdirBehavior::Blacklist,
+            add: IndexSet::new(),
+            sub: IndexSet::from(["/root", "/srv/data/"]),
+            fallback: None,
+        };
+        for refused in [
+            "/root",
+            "/root/",
+            "//root",
+            "/root/.",
+            "/srv/data",
+            "/srv//data/.",
+        ] {
+            assert!(!workdir.allows(refused), "{refused}");
+        }
+        for allowed in ["/tmp", "/root/sub", "/srv", "/tmp/../root"] {
+            assert!(workdir.allows(allowed), "{allowed}");
+        }
+        // the add list keeps its exact spelling
+        let workdir = ResolvedWorkdir {
+            behavior: WorkdirBehavior::Allowlist,
+            add: IndexSet::from(["/srv"]),
+            sub: IndexSet::new(),
+            fallback: None,
+        };
+        assert!(workdir.allows("/srv"));
+        assert!(!workdir.allows("/srv/"));
     }
 
     #[test]

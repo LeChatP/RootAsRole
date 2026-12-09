@@ -69,7 +69,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::{io, process::Command};
 
-use crate::pre_exec::{PRE_EXEC_ORCHESTRATOR, configure_pre_exec};
+use crate::pre_exec::{PRE_EXEC_ORCHESTRATOR, Workdir, configure_pre_exec};
 use rootasrole_core::util::{BOLD, RST, UNDERLINE, drop_effective};
 
 use crate::error::Failure;
@@ -258,6 +258,15 @@ fn missing_privileges() -> Option<String> {
     missing_privileges_reason(no_new_privs, permitted, capctl::bounding::probe())
 }
 
+/// The value of `option`, the next word. Without one, the arguments are invalid: dropping the
+/// option would run the command without the user, group, role, task or directory asked.
+fn value_of<S: AsRef<str>>(option: &str, value: Option<S>) -> SrResult<S> {
+    value.ok_or_else(|| {
+        eprintln_ignore_io_error!("dosr: the option {option} needs a value");
+        SrError::InvalidAgruments
+    })
+}
+
 fn getopt<S, I>(s: I) -> SrResult<Cli>
 where
     I: IntoIterator<Item = S>,
@@ -277,39 +286,40 @@ where
         match arg.as_ref() {
             // by their names only, as the test of CVE-2019-14287 below says: a string of digits,
             // which the policy takes for an id, is the name of nobody here
-            "-u" | "--user" => {
-                user = iter.next().map(|s| SUserType::by_name(s.as_ref()));
+            option @ ("-u" | "--user") => {
+                user = Some(SUserType::by_name(value_of(option, iter.next())?.as_ref()));
             }
-            "-g" | "--group" => {
-                group = iter.next().map(|s| {
-                    SGroups::Multiple(s.as_ref().split(',').map(SGroupType::by_name).collect())
-                });
+            option @ ("-g" | "--group") => {
+                let groups = value_of(option, iter.next())?;
+                group = Some(SGroups::Multiple(
+                    groups
+                        .as_ref()
+                        .split(',')
+                        .map(SGroupType::by_name)
+                        .collect(),
+                ));
             }
             "-S" | "--stdin" => {
                 args.stdin = true;
             }
-            "-r" | "--role" => {
-                role = iter.next().map(|s| s.as_ref().to_string());
+            option @ ("-r" | "--role") => {
+                role = Some(value_of(option, iter.next())?.as_ref().to_string());
             }
-            "-t" | "--task" => {
-                task = iter.next().map(|s| s.as_ref().to_string());
+            option @ ("-t" | "--task") => {
+                task = Some(value_of(option, iter.next())?.as_ref().to_string());
             }
             "-E" | "--preserve-env" => {
                 env.replace(EnvBehavior::Keep);
             }
-            "-D" | "--chdir" => {
-                workdir = iter.next().map(|s| s.as_ref().to_string());
+            option @ ("-D" | "--chdir") => {
+                workdir = Some(value_of(option, iter.next())?.as_ref().to_string());
             }
             #[cfg(feature = "timeout")]
             "-K" | "--remove-timestamp" => {
                 args.del_ts = true;
             }
-            "-p" | "--prompt" => {
-                let Some(prompt) = iter.next() else {
-                    error!("Missing prompt for -p option");
-                    return Err(SrError::InvalidAgruments);
-                };
-                args.prompt = Some(prompt.as_ref().to_string());
+            option @ ("-p" | "--prompt") => {
+                args.prompt = Some(value_of(option, iter.next())?.as_ref().to_string());
             }
             "-i" | "--info" => {
                 args.info = true;
@@ -439,7 +449,10 @@ fn main_inner() -> Result<(), Failure> {
         println_ignore_io_error!("{USAGE}");
         return Ok(());
     }
-    let user = make_cred().map_err(|_| SrError::SystemError)?;
+    let user = make_cred().map_err(|e| {
+        error!("The credentials of the caller cannot be read: {e}");
+        SrError::SystemError
+    })?;
     if args.del_ts {
         #[cfg(not(feature = "timeout"))]
         {
@@ -470,7 +483,12 @@ fn main_inner() -> Result<(), Failure> {
             .split(':')
             .collect::<Vec<_>>()
             .as_slice(),
-    )?;
+    )
+    .inspect_err(|failure| {
+        if failure.error == SrError::PermissionDenied {
+            say_if_the_current_directory_is_removed(&user, &args);
+        }
+    })?;
 
     debug!("Best exec settings: {execcfg:?}");
 
@@ -490,10 +508,8 @@ fn main_inner() -> Result<(), Failure> {
 
     // The command runs in the directory asked with -D, else in the one forced by the policy.
     // It is entered by the pre-exec steps, once the target user is set.
-    let workdir = args
-        .opt_filter
-        .as_ref()
-        .and_then(|f| f.workdir.as_ref())
+    let requested = args.opt_filter.as_ref().and_then(|f| f.workdir.as_ref());
+    let path = requested
         .map(PathBuf::from)
         .or_else(|| execcfg.workdir.clone())
         .map(|dir| CString::new(dir.into_os_string().into_vec()))
@@ -502,6 +518,14 @@ fn main_inner() -> Result<(), Failure> {
             error!("The working directory contains a NUL character");
             SrError::InvalidAgruments
         })?;
+    // the user chooses the directory with -D, or with the current one when the policy forces
+    // none: the directories that the task excludes are refused whatever their name
+    let excluded = if requested.is_some() || execcfg.workdir.is_none() {
+        excluded_directories(&execcfg.excluded_workdirs)?
+    } else {
+        Vec::new()
+    };
+    let workdir = Workdir { path, excluded };
 
     // The PAM session lives until the command ends: it is closed when dropped
     let session = open_session(authenticated, &user)?;
@@ -560,6 +584,53 @@ fn main_inner() -> Result<(), Failure> {
     exit_like(status)
 }
 
+/// The device and inode of the directories `dirs`, which the task excludes (its `sub` list).
+/// They are paths of the policy, read with `CAP_DAC_READ_SEARCH`, else `CAP_DAC_OVERRIDE`, when
+/// dosr cannot read them as the caller. A directory that does not exist excludes nothing. One
+/// that cannot be read refuses the command: dosr could not tell it from the directory entered.
+fn excluded_directories(dirs: &[PathBuf]) -> Result<Vec<(libc::dev_t, libc::ino_t)>, Failure> {
+    let stat = |dir: &PathBuf| nix::sys::stat::stat(dir).map_err(io::Error::from);
+    let mut excluded = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let found = stat(dir).or_else(|e| {
+            if e.kind() != io::ErrorKind::PermissionDenied {
+                return Err(e);
+            }
+            with_privileges(&[Cap::DAC_READ_SEARCH], || stat(dir))
+                .or_else(|_| with_privileges(&[Cap::DAC_OVERRIDE], || stat(dir)))
+        });
+        match found {
+            Ok(found) => excluded.push((found.st_dev, found.st_ino)),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ENOTDIR) =>
+            {
+                debug!("{}: excluded, but it does not exist", dir.display());
+            }
+            Err(e) => {
+                error!(
+                    "{}: the task excludes this working directory, which cannot be read: {e}",
+                    dir.display()
+                );
+                return Err(Failure::logged(SrError::ConfigurationError));
+            }
+        }
+    }
+    Ok(excluded)
+}
+
+/// On a refusal: when the current directory was removed and no -D chooses another one, no task
+/// can run the command in it, unless the policy forces a directory. This says nothing of the
+/// policy, the user can see it with pwd.
+fn say_if_the_current_directory_is_removed(user: &Cred, args: &Cli) {
+    let requested = args.opt_filter.as_ref().and_then(|f| f.workdir.as_ref());
+    if user.curdir.is_none() && requested.is_none() {
+        eprintln_ignore_io_error!(
+            "dosr: the current directory does not exist anymore: run dosr from another directory, or choose one with -D"
+        );
+    }
+}
+
 /// Where dosr stops after the password, before the PAM session: the command is not allowed, the
 /// task needs capabilities that this session cannot obtain, or `-i` only shows the task. The exit
 /// code of dosr then.
@@ -578,6 +649,7 @@ fn stop_before_session(user: &Cred, execcfg: &finder::BestExecSettings, args: &C
         println_ignore_io_error!(
             "You are not allowed to execute this command, this incident will be reported."
         );
+        say_if_the_current_directory_is_removed(user, args);
         error!(
             "User {} tried to execute command : \"{} {:?}\" without the permission.",
             &user.user.name,
@@ -787,7 +859,8 @@ fn execution_log_line(user: &Cred, execcfg: &finder::BestExecSettings, args: &Cl
         .and_then(|f| f.workdir.as_ref())
         .map(PathBuf::from)
         .or_else(|| execcfg.workdir.clone())
-        .unwrap_or_else(|| user.curdir.clone());
+        .or_else(|| user.curdir.clone())
+        .unwrap_or_else(|| PathBuf::from("unknown"));
     let target = execcfg
         .cred
         .setuid
@@ -843,7 +916,10 @@ fn make_cred() -> std::io::Result<Cred> {
             .collect(),
         tty: procfs::controlling_tty(),
         ppid: nix::unistd::getppid(),
-        curdir: std::env::current_dir()?,
+        // a removed current directory is no error: -D or the policy can choose where to run
+        curdir: std::env::current_dir()
+            .inspect_err(|e| info!("The current directory is unknown: {e}"))
+            .ok(),
     })
 }
 
@@ -1065,6 +1141,28 @@ mod tests {
         ));
     }
 
+    // an option without its value is refused, rather than dropped: the command would run without
+    // the user, group, role, task or directory asked
+    #[test]
+    fn test_getopt_refuses_an_option_without_its_value() {
+        for option in [
+            "-u", "--user", "-g", "--group", "-r", "--role", "-t", "--task", "-D", "--chdir", "-p",
+            "--prompt",
+        ] {
+            assert_eq!(
+                getopt(["dosr", option]).unwrap_err(),
+                SrError::InvalidAgruments,
+                "{option}"
+            );
+        }
+        // the next word is the value, whatever it is, so the command is still the last word
+        let args = getopt(["dosr", "-r", "-t", "ls"]).unwrap();
+        let filter = args.opt_filter.unwrap();
+        assert_eq!(filter.role.as_deref(), Some("-t"));
+        assert_eq!(filter.task, None);
+        assert_eq!(args.cmd_path, PathBuf::from("ls"));
+    }
+
     #[test]
     fn test_utf8_args_and_vars() {
         use std::os::unix::ffi::OsStringExt;
@@ -1170,6 +1268,7 @@ mod tests {
             getgroups().unwrap()
         );
         assert_eq!(user.ppid, Pid::parent());
+        assert_eq!(user.curdir, std::env::current_dir().ok());
     }
 
     #[test]

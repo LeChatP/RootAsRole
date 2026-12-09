@@ -10,6 +10,12 @@ E2E_POLICY="$POLICY_DIR/e2e.json"
 PLANTED_POLICY="$POLICY_DIR/planted.json"
 # a policy file whose task allows any command, written by command_not_found_is_said
 ANY_POLICY="$POLICY_DIR/any.json"
+# a policy file whose task excludes a directory (sub), and the names that reach that directory,
+# for excluded_directory_is_refused_under_any_name
+SUB_POLICY="$POLICY_DIR/sub.json"
+EXCLUDED_DIR=/var/tmp/rar-e2e-excluded
+EXCLUDED_LINK=/var/tmp/rar-e2e-link
+EXCLUDED_BIND=/mnt/rar-e2e-bind
 TEST_USER=rar-e2e
 TEST_PASSWORD=rar-e2e-password
 UNIT=rar-e2e
@@ -236,7 +242,11 @@ cleanup() {
     systemctl daemon-reload
     remove_policy "$PLANTED_POLICY"
     remove_policy "$ANY_POLICY"
+    remove_policy "$SUB_POLICY"
     remove_policy "$E2E_POLICY"
+    mountpoint -q "$EXCLUDED_BIND" && umount "$EXCLUDED_BIND"
+    rmdir "$EXCLUDED_BIND" "$EXCLUDED_DIR" 2>/dev/null
+    rm -f "$EXCLUDED_LINK"
     rm -f "$TTY_SCRIPT" "$NOT_EXECUTABLE"
     find "${LIBRARY_DIRS[@]}" -name "$ECHO_ON_MODULE" -path '*security*' -delete 2>/dev/null
     find "${LIBRARY_DIRS[@]}" -name "$MESSAGE_MODULE" -path '*security*' -delete 2>/dev/null
@@ -1261,10 +1271,9 @@ missing_group_leaves_the_task_out() {
     return 1
 }
 
-# a task that allows any command (the default policy) and whose PATH does not have the one typed:
-# dosr says that it is not found. The policy file was skipped before, "Configuration error".
-command_not_found_is_said() {
-    local out code found
+# a role e2e-any of the test user, whose task allows any command without authentication, with
+# /usr/bin as its PATH
+write_any_policy() {
     write_policy "$ANY_POLICY" "$(
         cat <<EOF
 {
@@ -1282,6 +1291,13 @@ command_not_found_is_said() {
 }
 EOF
     )"
+}
+
+# a task that allows any command (the default policy) and whose PATH does not have the one typed:
+# dosr says that it is not found. The policy file was skipped before, "Configuration error".
+command_not_found_is_said() {
+    local out code found
+    write_any_policy
     out=$(as_user dosr rar-e2e-no-such-command 2>&1)
     code=$?
     as_user dosr -r e2e-any true
@@ -1290,6 +1306,93 @@ EOF
     [ "$code" -eq 1 ] && [ "$found" -eq 0 ] &&
         grep -qF 'dosr: rar-e2e-no-such-command: command not found' <<<"$out" &&
         ! grep -qF 'Configuration error' <<<"$out"
+}
+
+# run from a directory that was removed: the command runs in the directory of -D, and without
+# one dosr refuses and says why. Both gave "System error" before, whatever the policy.
+removed_current_directory_is_said() {
+    local gone=/tmp/rar-e2e-gone in_gone out code chdir
+    in_gone="mkdir $gone && cd $gone && rmdir $gone && dosr"
+    rmdir "$gone" 2>/dev/null
+    write_any_policy
+    chdir=$(as_user sh -c "$in_gone -r e2e-any -D / /usr/bin/pwd" 2>&1)
+    out=$(as_user sh -c "$in_gone -r e2e-any /usr/bin/true" 2>&1)
+    code=$?
+    remove_policy "$ANY_POLICY"
+    rmdir "$gone" 2>/dev/null
+    [ "$chdir" = "/" ] && [ "$code" -eq 1 ] &&
+        grep -qF 'dosr: the current directory does not exist anymore' <<<"$out" &&
+        ! grep -qF 'System error' <<<"$out"
+}
+
+# -D names a directory that the target user cannot enter: dosr says so, without and with a
+# terminal, and the command does not start. It was shown as an error of the command,
+# "dosr: /usr/bin/true : Permission denied (os error 13)".
+directory_that_cannot_be_entered_is_said() {
+    local said="dosr: cannot enter the working directory: Permission denied" out tty code
+    command -v script >/dev/null || return 77
+    write_any_policy
+    out=$(as_user dosr -r e2e-any -D /root /usr/bin/true 2>&1 </dev/null)
+    code=$?
+    tty=$(no_input | as_user script -qec "dosr -r e2e-any -D /root /usr/bin/true" /dev/null |
+        tr -d '\r')
+    remove_policy "$ANY_POLICY"
+    [ "$code" -eq 1 ] && [ "$out" = "$said" ] && [ "$tty" = "$said" ] || {
+        echo "without a terminal ($code): $out; with one: $tty" >&2
+        return 1
+    }
+}
+
+# a directory of the sub list of a task is refused under any name that reaches it: another
+# spelling, `..`, a symbolic link, a bind mount with -D or as the current directory. The policy
+# compared names only: `-D /root/` passed a sub list of /root. dosr says "Permission denied" as
+# for any refusal, and the command does not start.
+excluded_directory_is_refused_under_any_name() {
+    local name out ran="" allowed
+    command -v mountpoint >/dev/null || return 77
+    mkdir -p "$EXCLUDED_DIR" "$EXCLUDED_BIND" && chmod 755 "$EXCLUDED_DIR" "$EXCLUDED_BIND"
+    ln -sfn "$EXCLUDED_DIR" "$EXCLUDED_LINK"
+    mount --bind "$EXCLUDED_DIR" "$EXCLUDED_BIND" || return 1
+    write_policy "$SUB_POLICY" "$(
+        cat <<EOF
+{
+  "version": "$(installed_version)",
+  "options": { "authentication": "skip" },
+  "roles": [{
+    "name": "e2e-sub",
+    "actors": [{ "user": "$TEST_USER" }],
+    "tasks": [{
+      "name": "sub",
+      "options": { "workdir": { "default": "all", "sub": ["$EXCLUDED_DIR"] } },
+      "commands": ["/usr/bin/pwd"]
+    }]
+  }]
+}
+EOF
+    )"
+    for name in "$EXCLUDED_DIR" "$EXCLUDED_DIR/" "/var/tmp/../tmp/${EXCLUDED_DIR##*/}" \
+        "$EXCLUDED_LINK" "$EXCLUDED_BIND"; do
+        out=$(as_user dosr -r e2e-sub -D "$name" /usr/bin/pwd 2>&1 </dev/null) ||
+            [ "$out" != "dosr: Permission denied" ] && ran+="-D $name: $out; "
+    done
+    out=$(as_user sh -c "cd $EXCLUDED_BIND && dosr -r e2e-sub /usr/bin/pwd" 2>&1 </dev/null) ||
+        [ "$out" != "dosr: Permission denied" ] && ran+="in $EXCLUDED_BIND: $out; "
+    allowed=$(as_user dosr -r e2e-sub -D /var/tmp /usr/bin/pwd 2>&1 </dev/null)
+    remove_policy "$SUB_POLICY"
+    umount "$EXCLUDED_BIND"
+    rmdir "$EXCLUDED_BIND" "$EXCLUDED_DIR"
+    rm -f "$EXCLUDED_LINK"
+    [ -z "$ran" ] && [ "$allowed" = /var/tmp ] || {
+        echo "not refused: $ran -D /var/tmp: $allowed" >&2
+        return 1
+    }
+}
+
+# an option without its value is refused, rather than dropped: dosr went on without the role
+option_without_its_value_is_refused() {
+    local out
+    out=$(as_user dosr -r 2>&1) && return 1
+    grep -qF 'dosr: the option -r needs a value' <<<"$out"
 }
 
 # a top-level alternation is anchored on both sides: ^one|two$ allows one or two alone, no longer
@@ -1710,7 +1813,9 @@ EOF
 
 # without a terminal, a signal that a process of the command sends to its process group (kill 0)
 # reaches the command once, as under sudo: dosr, in that group, gave it again; the command counts
-# the signals it gets through the wakeup fd of python, a byte for each
+# the signals it gets through the wakeup fd of python, a byte for each. dosr reads the group of
+# the sender when it handles the signal: the sender stays alive until then, it ignores the signal
+# and sleeps. A sender already reaped is not recognised, a race that this check leaves out.
 signal_to_the_group_reaches_the_command_once() {
     local script=/tmp/rar-e2e-group.py got
     command -v python3 >/dev/null || return 77
@@ -1721,7 +1826,7 @@ os.set_blocking(r, False)
 os.set_blocking(w, False)
 signal.signal(signal.SIGTERM, lambda *args: None)
 signal.set_wakeup_fd(w)
-os.system("kill -TERM 0")
+os.system("trap '' TERM; kill -TERM 0; sleep 2")
 time.sleep(1)
 print(len(os.read(r, 100)))
 EOF
@@ -1952,6 +2057,10 @@ check "a task that changes the user gives the groups of the target user" groups_
 check "from: caller keeps the groups of the caller" groups_of_the_caller_with_from
 check "a task whose group does not exist is left out" missing_group_leaves_the_task_out
 check "a command that the PATH of a task allowing any command does not have is not found" command_not_found_is_said
+check "a removed current directory is said, and -D still chooses where to run" removed_current_directory_is_said
+check "a working directory that the target cannot enter is said, not shown as the command's" directory_that_cannot_be_entered_is_said
+check "an option without its value is refused" option_without_its_value_is_refused
+check "a directory that a task excludes is refused under any name" excluded_directory_is_refused_under_any_name
 check "a top-level alternation is anchored on both sides" alternation_is_anchored
 check "the terminal of a command run as another user stays with the caller" terminal_stays_with_the_caller
 check "tty owner target gives the terminal to the user of the command" terminal_given_to_the_target
