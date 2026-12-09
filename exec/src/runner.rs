@@ -826,6 +826,11 @@ fn run_in_pty(
 /// `exec/use_pty/parent.rs` and `exec/no_pty.rs`): sent by the command, by a process of its group,
 /// or by a process of the group that dosr leads (without a pty, the command is in it, and a
 /// signal to the group reached it already).
+///
+/// The group of the sender is read when the runner handles the signal, not when it was sent:
+/// `siginfo` carries no group. A sender that has already exited and been reaped (a shell that
+/// runs `kill 0` and gets the signal itself) is not recognised, and the command gets the signal
+/// a second time.
 fn is_self_terminating(signaler_pid: libc::pid_t, command_pid: libc::pid_t) -> bool {
     if signaler_pid <= 0 || command_pid <= 0 {
         return false;

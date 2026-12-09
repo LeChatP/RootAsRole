@@ -496,7 +496,7 @@ mod test {
         setup();
         let cred = Cred {
             user: User::from_uid(0.into()).unwrap().unwrap(),
-            curdir: "".into(),
+            curdir: None,
             groups: vec![],
             tty: None,
             ppid: Pid::parent(),
@@ -523,7 +523,7 @@ mod test {
         setup();
         let cred = Cred {
             user: User::from_uid(0.into()).unwrap().unwrap(),
-            curdir: "".into(),
+            curdir: None,
             groups: vec![],
             tty: None,
             ppid: Pid::parent(),
@@ -558,7 +558,7 @@ mod test {
     fn caller() -> Cred {
         Cred {
             user: User::from_uid(0.into()).unwrap().unwrap(),
-            curdir: "".into(),
+            curdir: None,
             groups: vec![],
             tty: None,
             ppid: Pid::parent(),
@@ -606,14 +606,14 @@ mod test {
         setup();
         let creator = Cred {
             user: User::from_uid(0.into()).unwrap().unwrap(),
-            curdir: "".into(),
+            curdir: None,
             groups: vec![],
             tty: None,
             ppid: Pid::parent(),
         };
         let other_process = Cred {
             user: User::from_uid(0.into()).unwrap().unwrap(),
-            curdir: "".into(),
+            curdir: None,
             groups: vec![],
             tty: None,
             ppid: Pid::this(),
@@ -636,7 +636,7 @@ mod test {
     fn is_valid_after(edit: fn(&mut Cookiev2)) -> bool {
         let cred = Cred {
             user: User::from_uid(0.into()).unwrap().unwrap(),
-            curdir: "".into(),
+            curdir: None,
             groups: vec![],
             tty: None,
             ppid: Pid::parent(),
@@ -734,7 +734,7 @@ mod test {
     fn root_cred() -> Cred {
         Cred {
             user: User::from_uid(0.into()).unwrap().unwrap(),
-            curdir: "".into(),
+            curdir: None,
             groups: vec![],
             tty: None,
             ppid: Pid::parent(),
@@ -810,7 +810,7 @@ mod test {
     fn test_parent_record_without_tty_uses_parent_process() {
         let mut cred = Cred {
             user: User::from_uid(0.into()).unwrap().unwrap(),
-            curdir: "".into(),
+            curdir: None,
             groups: vec![],
             tty: None,
             ppid: Pid::parent(),

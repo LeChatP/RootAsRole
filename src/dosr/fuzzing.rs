@@ -144,7 +144,7 @@ mod tests {
             groups: Vec::new(),
             tty: None,
             ppid: Pid::from_raw(1),
-            curdir: PathBuf::from("/"),
+            curdir: Some(PathBuf::from("/")),
         };
         let env = vec![
             ("KEEP".to_string(), "kept".to_string()),

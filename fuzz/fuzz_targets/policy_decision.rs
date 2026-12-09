@@ -114,7 +114,7 @@ fn users() -> &'static [Cred] {
                 groups: Vec::new(),
                 tty: None,
                 ppid: Pid::from_raw(1),
-                curdir: PathBuf::from("/"),
+                curdir: Some(PathBuf::from("/")),
             })
             .collect()
     })

@@ -85,6 +85,10 @@ pub struct BestExecSettings {
     /// The working directory to set, if specified in policy
     pub workdir: Option<PathBuf>,
     #[builder(default)]
+    /// The directories of the `sub` list of the task, where the user may not run the command,
+    /// whatever their name: dosr compares them with the directory entered (see `pre_exec`)
+    pub excluded_workdirs: Vec<PathBuf>,
+    #[builder(default)]
     /// Whether the Linux Capabilities are [bounded](https://www.man7.org/linux/man-pages/man7/capabilities.7.html)
     pub bounding: SBounding,
     #[builder(default)]
@@ -152,7 +156,7 @@ where
         if e.kind() != std::io::ErrorKind::PermissionDenied {
             error!("{}: {e}", rar_cfg_path.display());
         }
-        Failure::logged(e.into())
+        Failure::logged(policy_read_error(&e))
     })?;
     let storage_settings = settings_file.data.data.settings.unwrap_or_default();
     let immutable = storage_settings.immutable.unwrap_or(false);
@@ -167,13 +171,19 @@ where
         )]
         let file = rootasrole_core::util::read_with_privileges(file_path).map_err(|e| {
             error!("{}: {e}", file_path.display());
-            FileError::Refused(e.into())
+            FileError::Refused(policy_read_error(&e))
         })?;
-        // both checks log why they refuse the file
-        check_others_permissions(file_path, &file).map_err(|e| FileError::Refused(e.into()))?;
+        // both checks log why they refuse the file; an error of reading its metadata is logged here
+        let check_failed = |e: std::io::Error| {
+            if e.kind() != std::io::ErrorKind::PermissionDenied {
+                error!("{}: {e}", file_path.display());
+            }
+            FileError::Refused(policy_read_error(&e))
+        };
+        check_others_permissions(file_path, &file).map_err(check_failed)?;
         if immutable {
             // a file added to the policy without CAP_LINUX_IMMUTABLE is not trusted
-            check_immutable(file_path, &file).map_err(|e| FileError::Refused(e.into()))?;
+            check_immutable(file_path, &file).map_err(check_failed)?;
         }
         let method = settings_file.data.data.method;
         let reader = BufReader::new(&file);
@@ -289,6 +299,17 @@ fn best_of_directory(
         error,
         reason_logged: refused,
     })
+}
+
+/// The error of reading a file of the policy. An open refused means that dosr lacks its
+/// capabilities, which `dosr_main` says, or that other users can write the file. Anything else
+/// (missing, invalid) is a fault of the policy, not of the command.
+fn policy_read_error(e: &std::io::Error) -> SrError {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        SrError::PermissionDenied
+    } else {
+        SrError::ConfigurationError
+    }
 }
 
 /// Why a file of the policy gives no task.
@@ -560,6 +581,7 @@ impl BestExecSettings {
         result.root = opt_stack.calc_privileged();
         result.umask = opt_stack.calc_umask();
         result.workdir = opt_stack.calc_workdir();
+        result.excluded_workdirs = opt_stack.calc_excluded_workdirs();
         Ok(result)
     }
 
@@ -714,14 +736,22 @@ impl BestExecSettings {
                 );
                 return Ok(false);
             }
-        } else if workdir.fallback.is_none()
-            && Self::allowed_workdir(&workdir, cred.curdir.as_os_str().to_string_lossy().as_ref())
+        } else if workdir.fallback.is_none() {
+            // a removed directory has no path that the settings could allow
+            let Some(curdir) = cred.curdir.as_ref() else {
+                debug!(
+                    "task_settings: deny task due to the current directory, which was removed, while the command would run in it"
+                );
+                return Ok(false);
+            };
+            if Self::allowed_workdir(&workdir, curdir.as_os_str().to_string_lossy().as_ref())
                 .is_false()
-        {
-            debug!(
-                "task_settings: deny task due to the current directory do not match to allowed settings"
-            );
-            return Ok(false);
+            {
+                debug!(
+                    "task_settings: deny task due to the current directory do not match to allowed settings"
+                );
+                return Ok(false);
+            }
         }
         if cli.info && temp_opt_stack.calc_info().is_hide() {
             debug!("task_settings: deny task due to inherited from role or config info hide");
@@ -1128,6 +1158,15 @@ mod tests {
         tasks: &[&String],
         cli: &Cli,
     ) -> SrResult<(String, PathBuf, Vec<String>, Vec<String>)> {
+        best_task_of(tasks, cli, &dummy_cred())
+    }
+
+    /// `best_task_for` for the caller `cred`.
+    fn best_task_of(
+        tasks: &[&String],
+        cli: &Cli,
+        cred: &Cred,
+    ) -> SrResult<(String, PathBuf, Vec<String>, Vec<String>)> {
         use serde::de::DeserializeSeed;
         let policy = format!(
             r#"{{"roles":[{{"name":"r","actors":[{{"type":"user","id":{}}}],"tasks":[{}]}}]}}"#,
@@ -1138,13 +1177,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let cred = dummy_cred();
         let env_path = ["/usr/bin"];
-        let data = super::de::ConfigFinderDeserializer { cli, cred: &cred }
+        let data = super::de::ConfigFinderDeserializer { cli, cred }
             .deserialize(&mut serde_json::Deserializer::from_str(&policy))
             .expect("valid policy");
         let user_env = vec![("A_VAR", "a"), ("B_VAR", "b"), ("C_VAR", "c")];
-        let settings = BestExecSettings::retrieve_settings(cli, &cred, &data, user_env, &env_path)?;
+        let settings = BestExecSettings::retrieve_settings(cli, cred, &data, user_env, &env_path)?;
         let kept = ["A_VAR", "B_VAR", "C_VAR"]
             .into_iter()
             .filter(|var| settings.env.contains_key(*var))
@@ -1399,6 +1437,77 @@ mod tests {
         let task = r#"{"name":"w","cred":{},"commands":["/usr/bin/ls"],"options":{"workdir":{"default":"none","add":["/srv"]}}}"#
             .to_string();
         assert!(best_task(&[&task], "/usr/bin/ls").is_err());
+    }
+
+    // the directories that the task excludes go to the pre-exec steps, which compare them with
+    // the directory entered; another spelling is refused by the policy already
+    #[test]
+    fn test_excluded_directories_of_the_task_are_kept() {
+        let policy = format!(
+            r#"{{"roles":[{{"name":"r","actors":[{{"type":"user","id":{}}}],"tasks":[{{"name":"t","cred":{{}},"commands":["/usr/bin/ls"],"options":{{"workdir":{{"default":"all","sub":["/root","/srv/"]}}}}}}]}}]}}"#,
+            nix::unistd::getuid()
+        );
+        let settings = |workdir: &str| {
+            let cli = Cli::builder()
+                .cmd_path("/usr/bin/ls".to_string())
+                .opt_filter(
+                    FilterMatcher::builder()
+                        .workdir(workdir.to_string())
+                        .build(),
+                )
+                .build();
+            let cred = dummy_cred();
+            let data = serde::de::DeserializeSeed::deserialize(
+                super::de::ConfigFinderDeserializer {
+                    cli: &cli,
+                    cred: &cred,
+                },
+                &mut serde_json::Deserializer::from_str(&policy),
+            )
+            .expect("valid policy");
+            BestExecSettings::retrieve_settings(&cli, &cred, &data, [("A", "B")], &["/usr/bin"])
+        };
+        // the policy keeps the sub list in a set
+        let mut excluded = settings("/tmp").unwrap().excluded_workdirs;
+        excluded.sort();
+        assert_eq!(
+            excluded,
+            vec![PathBuf::from("/root"), PathBuf::from("/srv/")]
+        );
+        for refused in ["/root/", "//root", "/root/.", "/srv"] {
+            assert_eq!(
+                settings(refused).unwrap_err(),
+                SrError::PermissionDenied,
+                "{refused}"
+            );
+        }
+    }
+
+    // a removed current directory has no path: the command cannot run in it, but it still runs
+    // in a directory asked with -D, or forced by the policy
+    #[test]
+    fn test_a_removed_current_directory_matches_no_task_that_would_run_in_it() {
+        let mut gone = dummy_cred();
+        gone.curdir = None;
+        let ls = Cli::builder().cmd_path("/usr/bin/ls".to_string()).build();
+        let any_dir = r#"{"name":"w","cred":{},"commands":["/usr/bin/ls"]}"#.to_string();
+        assert_eq!(
+            best_task_of(&[&any_dir], &ls, &dummy_cred()).unwrap().0,
+            "w"
+        );
+        assert_eq!(
+            best_task_of(&[&any_dir], &ls, &gone).unwrap_err(),
+            SrError::PermissionDenied
+        );
+        let chdir = Cli::builder()
+            .cmd_path("/usr/bin/ls".to_string())
+            .opt_filter(FilterMatcher::builder().workdir("/".to_string()).build())
+            .build();
+        assert_eq!(best_task_of(&[&any_dir], &chdir, &gone).unwrap().0, "w");
+        let forced =
+            r#"{"name":"w","cred":{},"commands":["/usr/bin/ls"],"options":{"workdir":"/srv"}}"#
+                .to_string();
+        assert_eq!(best_task_of(&[&forced], &ls, &gone).unwrap().0, "w");
     }
 
     #[test]
@@ -2309,13 +2418,14 @@ mod tests {
             write_file(&refused, &invalid, json, 0o600);
             assert_eq!(cat(), failure(SrError::ConfigurationError, true));
         }
+        // a missing file is a fault of the policy, not of the command
         std::fs::remove_file(&refused).unwrap();
-        assert_eq!(cat(), failure(SrError::ExecutionFailed, true));
+        assert_eq!(cat(), failure(SrError::ConfigurationError, true));
         // a root file that cannot be read, or none
         std::fs::write(&root, "not a root file").unwrap();
-        assert_eq!(cat(), failure(SrError::SystemError, true));
+        assert_eq!(cat(), failure(SrError::ConfigurationError, true));
         std::fs::remove_file(&root).unwrap();
-        assert_eq!(cat(), failure(SrError::ExecutionFailed, true));
+        assert_eq!(cat(), failure(SrError::ConfigurationError, true));
     }
 
     /// The role, task and command chosen for `cmd` with the plugins, from `roles`.
@@ -2670,7 +2780,7 @@ mod tests {
             groups: Vec::new(),
             tty: None,
             ppid: nix::unistd::Pid::from_raw(1),
-            curdir: PathBuf::from("/"),
+            curdir: Some(PathBuf::from("/")),
         };
         let nobody = nix::unistd::User::from_name("nobody").unwrap().unwrap();
         let group = nix::unistd::Group::from_gid(nix::unistd::getgid())

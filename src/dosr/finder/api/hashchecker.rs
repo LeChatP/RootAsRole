@@ -217,19 +217,24 @@ fn match_command_line(
     cmd_min: &mut CmdMin,
     final_path: &mut Option<PathBuf>,
 ) {
-    let mut result = match_path(checker, env_path, cmd_path, &role_command[0], final_path);
+    // an empty command names no program: it matches nothing, like the other errors of the plugin
+    let Some((role_program, role_args)) = role_command.split_first() else {
+        warn!("The command of a hashchecker entry is empty: it matches nothing");
+        return;
+    };
+    let mut result = match_path(checker, env_path, cmd_path, role_program, final_path);
     if !result.matching() {
         *cmd_min = result;
         return;
     }
     // a command written without arguments allows none, like without the plugin
-    if role_command.len() == 1 {
+    if role_args.is_empty() {
         if cmd_args.is_empty() {
             *cmd_min = result;
         }
         return;
     }
-    match match_args(cmd_args, &shell_words::join(&role_command[1..])) {
+    match match_args(cmd_args, &shell_words::join(role_args)) {
         Ok(args_result) => result = args_result,
         Err(err) => {
             debug!("Error: {err}");
@@ -339,6 +344,26 @@ mod tests {
             nix::sys::stat::FchmodatFlags::NoFollowSymlink, // No special flags
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn an_empty_command_matches_nothing() {
+        register();
+        for json in [r#"{"command": ""}"#, r#"{"command": "  "}"#] {
+            let mut final_path = None;
+            let mut cmd_min = CmdMin::default();
+            process_complex_command(
+                json,
+                &["/usr/bin"],
+                &PathBuf::from("/usr/bin/true"),
+                &[],
+                &mut final_path,
+                &mut cmd_min,
+            )
+            .unwrap();
+            assert!(!cmd_min.matching(), "{json}");
+            assert_eq!(final_path, None, "{json}");
+        }
     }
 
     #[test]

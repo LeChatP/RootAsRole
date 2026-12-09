@@ -229,6 +229,9 @@ impl MonitorClosure {
 /// Determines if a signal from `signaler_pid` should be considered self-terminating for the command process.
 /// A signal is considered self-terminating if it originates from the command process itself or
 /// from a process in the same process group.
+///
+/// The group of the sender is read when the monitor handles the signal: a sender that has already
+/// exited and been reaped is not recognised, and the command gets the signal again.
 fn is_self_terminating(
     signaler_pid: libc::pid_t,
     command_pid: libc::pid_t,
