@@ -15,6 +15,7 @@ RAR_PAM_SERVICE = "dosr"
 RAR_BIN_PATH = "/usr/bin"
 RAR_CFG_IMMUTABLE = "true"
 RAR_CHSR_EDITOR_PATH = "/usr/bin/vim,/usr/bin/nano,/usr/bin/emacs,/usr/bin/joe,/usr/bin/micro"
+RAR_CHSR_LIBRARY_PATH = "/lib,/usr/lib,/lib64,/usr/lib64" # to be edited for each distribution
 RAR_LOG_COMMAND = "journalctl -t dosr -p info"
 RAR_TIMEOUT_TYPE = "ppid"
 RAR_TIMEOUT_DURATION = "00:05:00"
@@ -56,6 +57,7 @@ These variables allows a customized compilation of the binary. With these variab
 | `RAR_CFG_DATA_PATH` | Directory/File Path | Path to configuration data directory. The directory must exist before compiling, or its name must end with `.d`. |
 | `RAR_CFG_IMMUTABLE` | Boolean String (`"true"` \| `"false"`) | When true, enforces strict write protection/immutability on `RAR_CFG_PATH`, `RAR_CFG_DATA_PATH`, and their top-level contents (non-recursive). Only in a release build: a debug build never sets the flag. |
 | `RAR_CHSR_EDITOR_PATH` | Comma-separated (`,`) binary paths | The editors that `chsr editor` may run. `chsr` takes the one that `/usr/bin/editor` points to when it is in the list, otherwise the first one installed, and `RAR_EDITOR` can only choose among them. vim, nano, emacs, joe and micro are tested under the sandbox of the editor: another editor may not start there. |
+| `RAR_CHSR_LIBRARY_PATH` | Comma-separated (`,`) folder paths | Where the libraries of these editors are. Without them, `chsr editor` cannot start an editor. The default suits Debian, Arch Linux and Fedora: to proper apply PoLP, you need to set this variable to the correct paths. |
 | `RAR_PAM_SERVICE` | String | The exact system PAM service configuration identifier called during user authentication. |
 | `RAR_LOG_COMMAND` | String | The command that `dosr` names to the user after an error whose reason is only in the log, like a refused policy file. `-p info` leaves out the debug lines of the PAM modules. Empty, `dosr` only says to look in the system log. On a system without journald, set your own command, or leave it empty. |
 
