@@ -40,12 +40,80 @@ const EDITOR_DATA: &[&str] = &[
     "/usr/share/X11/locale",
 ];
 
+/// Where the libraries and the ELF interpreter of the editors are (`RAR_CHSR_LIBRARY_PATH`): under
+/// `/usr/lib` on Debian and Arch, `/usr/lib64` on Fedora and openSUSE, elsewhere on NixOS. Both
+/// domains need them: without them the editor does not start.
+const LIBRARY_PATHS: &[&str] = &konst::iter::collect_const!(&str =>
+    konst::string::split(env!("RAR_CHSR_LIBRARY_PATH"), ","),
+        map(str::trim_ascii),
+);
+
+/// Whether every path is absolute. An empty one is accepted, and skipped ([`library_paths`]).
+const fn all_absolute(paths: &[&str]) -> bool {
+    let mut i = 0;
+    while i < paths.len() {
+        let path = paths[i].as_bytes();
+        if !path.is_empty() && path[0] != b'/' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// a relative path would open to the editor a folder of wherever chsr is started
+const _: () = assert!(
+    all_absolute(LIBRARY_PATHS),
+    "RAR_CHSR_LIBRARY_PATH must hold absolute paths, separated by commas"
+);
+
+fn library_paths() -> impl Iterator<Item = &'static str> {
+    LIBRARY_PATHS
+        .iter()
+        .copied()
+        .filter(|path| !path.is_empty())
+}
+
 /// The controlling terminal, which emacs opens again instead of the one it inherits: the editor
 /// already holds that terminal as its standard input and output, so this gives it nothing more.
 const TERMINAL: &str = "/dev/tty";
 
 fn terminal_access() -> BitFlags<AccessFs> {
     AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev
+}
+
+/// What [`full_program_lock`] opens besides the files of chsr: the editors and the libraries, which
+/// keep execute (the kernel checks it on the interpreter in every nested domain), and the data.
+fn program_paths() -> Vec<(&'static str, BitFlags<AccessFs>)> {
+    let read = AccessFs::from_read(ABI::V6);
+    let data = read & !AccessFs::Execute;
+    SYSTEM_EDITOR_LIST
+        .iter()
+        .filter(|editor| !editor.is_empty())
+        .map(|&editor| (editor, read))
+        .chain(EDITOR_DATA.iter().map(|&path| (path, data)))
+        .chain([(TERMINAL, terminal_access())])
+        .chain(library_paths().map(|path| (path, read)))
+        .collect()
+}
+
+/// What [`editor_lock`] opens besides the temporary folder. The editor binary and its interpreter
+/// keep execute; everything else is read-only, so no other program under the library paths (e.g.
+/// `/usr/lib/klibc/bin/sh`) can be run.
+fn editor_paths<'a>(
+    editor: &'a str,
+    interpreter: Option<&'a str>,
+) -> Vec<(&'a str, BitFlags<AccessFs>)> {
+    let read = AccessFs::from_read(ABI::V6);
+    let data = read & !AccessFs::Execute;
+    [Some(editor), interpreter]
+        .into_iter()
+        .flatten()
+        .map(|path| (path, read))
+        .chain(EDITOR_DATA.iter().map(|&path| (path, data)))
+        .chain([(TERMINAL, terminal_access())])
+        .chain(library_paths().map(|path| (path, data)))
+        .collect()
 }
 
 /// Landlock on the whole chsr process: it may write only the policy files and the temporary folder
@@ -56,8 +124,6 @@ pub fn full_program_lock(
     folder: &PathBuf,
     rar_cfg_data_path: &str,
 ) -> Result<RestrictionStatus, Box<dyn std::error::Error>> {
-    let read = AccessFs::from_read(ABI::V6);
-    let data = read & !AccessFs::Execute;
     let mut ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(ABI::V6))?
         .create()?
@@ -83,17 +149,7 @@ pub fn full_program_lock(
             PathFd::new(CHSR_RUN_DIR)?,
             AccessFs::RemoveDir,
         ))?;
-    let optional = SYSTEM_EDITOR_LIST
-        .iter()
-        .filter(|editor| !editor.is_empty())
-        .map(|&editor| (editor, read))
-        .chain(EDITOR_DATA.iter().map(|&path| (path, data)))
-        .chain([
-            (TERMINAL, terminal_access()),
-            ("/lib", read),
-            ("/usr/lib", read),
-        ]);
-    for (path, access) in optional {
+    for (path, access) in program_paths() {
         if let Some(rule) = optional_rule(path, access) {
             ruleset = ruleset.add_rule(rule)?;
         }
@@ -107,15 +163,13 @@ pub fn full_program_lock(
 /// Landlock on the editor child, nested under [`full_program_lock`]. The editor may write only the
 /// temporary folder, read and run only its own binary and interpreter, and read its assets. It
 /// cannot write nor read the policy files (so no `:w` of the policy, bypassing chsr), nor execute
-/// another program such as a shell under `/usr/lib` (a shell escape). Applied in the editor's
+/// another program such as a shell under the library paths (a shell escape). Applied in the editor's
 /// `pre_exec`, after `no_new_privs` is already set by [`full_program_lock`].
 pub fn editor_lock(folder: &Path, editor: &str) -> std::io::Result<()> {
     build_editor_domain(folder, editor).map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 fn build_editor_domain(folder: &Path, editor: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let read = AccessFs::from_read(ABI::V6);
-    let data = read & !AccessFs::Execute;
     // the one writable place: the file being edited and the editor's swap files
     let mut ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(ABI::V6))?
@@ -124,20 +178,8 @@ fn build_editor_domain(folder: &Path, editor: &str) -> Result<(), Box<dyn std::e
             PathFd::new(folder)?,
             AccessFs::from_all(ABI::V6),
         ))?;
-    // the editor binary and its interpreter keep execute; everything else is read-only, so no
-    // other program under /lib or /usr/lib (e.g. /usr/lib/klibc/bin/sh) can be run
-    let mut optional: Vec<(&str, BitFlags<AccessFs>)> = vec![(editor, read)];
     let interpreter = editor_interpreter(editor);
-    if let Some(interpreter) = interpreter.as_deref() {
-        optional.push((interpreter, read));
-    }
-    optional.extend(EDITOR_DATA.iter().map(|&path| (path, data)));
-    optional.extend([
-        (TERMINAL, terminal_access()),
-        ("/lib", data),
-        ("/usr/lib", data),
-    ]);
-    for (path, access) in optional {
+    for (path, access) in editor_paths(editor, interpreter.as_deref()) {
         if let Some(rule) = optional_rule(path, access) {
             ruleset = ruleset.add_rule(rule)?;
         }
@@ -169,6 +211,10 @@ fn optional_rule(path: &str, access: BitFlags<AccessFs>) -> Option<PathBeneath<P
 /// stays allowed, or the editor could not start; where it may run a program is Landlock's job
 /// ([`full_program_lock`] grants execute on the editor paths only). The list refuses the syscalls
 /// that reconfigure the machine or read another process, which an edit never uses.
+///
+/// A name that the libseccomp of the system does not know stops the editor from starting: before
+/// adding one, check the versions of the supported distributions. This list needs 2.5.2, for
+/// `mount_setattr` and `quotactl_fd`.
 const BLOCKED_SYSCALLS: &[&str] = &[
     // process creation: glibc uses clone, so these are rarely reached, but harmless to refuse;
     // clone and clone3 stay allowed, the editor may need them, and Landlock gates the execve
@@ -196,6 +242,14 @@ const BLOCKED_SYSCALLS: &[&str] = &[
     "pivot_root",
     "setns",
     "unshare",
+    // the mount API of Linux 5.2 and 5.12, which does what mount does
+    "open_tree",
+    "move_mount",
+    "fsopen",
+    "fsconfig",
+    "fsmount",
+    "fspick",
+    "mount_setattr",
     // machine-wide state
     "reboot",
     "iopl",
@@ -203,6 +257,7 @@ const BLOCKED_SYSCALLS: &[&str] = &[
     "syslog",
     "acct",
     "quotactl",
+    "quotactl_fd",
     "swapon",
     "swapoff",
     // userfaultfd and io_uring give ways to run work the filter cannot see
@@ -268,10 +323,53 @@ mod tests {
     }
 
     #[test]
+    fn test_both_domains_open_the_library_paths() {
+        let read = AccessFs::from_read(ABI::V6);
+        // on Fedora the interpreter and the libraries are under /usr/lib64: the editor did not start
+        for path in ["/lib", "/usr/lib", "/lib64", "/usr/lib64"] {
+            assert!(library_paths().any(|library| library == path), "{path}");
+        }
+        let program = program_paths();
+        let editor = editor_paths("/usr/bin/vim", Some("/lib64/ld.so"));
+        for path in library_paths() {
+            assert!(program.contains(&(path, read)), "{path}");
+            // the editor reads the libraries, and runs no program among them
+            assert!(
+                editor.contains(&(path, read & !AccessFs::Execute)),
+                "{path}"
+            );
+        }
+        let runs: Vec<_> = editor
+            .iter()
+            .filter(|(_, access)| access.contains(AccessFs::Execute))
+            .map(|&(path, _)| path)
+            .collect();
+        assert_eq!(runs, ["/usr/bin/vim", "/lib64/ld.so"]);
+    }
+
+    #[test]
+    fn test_a_library_path_must_be_absolute() {
+        assert!(all_absolute(&["/lib", "/nix/store", ""]));
+        assert!(!all_absolute(&["/lib", "lib64"]));
+    }
+
+    #[test]
     fn test_the_seccomp_filter_builds() {
         // every blocked syscall resolves and every architecture is added without error
         assert!(seccomp_filter().is_ok());
     }
+
+    // the syscalls that do what mount and quotactl do, which the filter must refuse too
+    const NEWER_MOUNT_AND_QUOTA: [&str; 8] = [
+        "open_tree",
+        "move_mount",
+        "fsopen",
+        "fsconfig",
+        "fsmount",
+        "fspick",
+        "mount_setattr",
+        "quotactl_fd",
+    ];
 
     // a blocked syscall returns EPERM once the filter is loaded, an ordinary one still works; the
     // filter is permanent, so it is loaded in a forked child
@@ -279,6 +377,10 @@ mod tests {
     fn test_seccomp_denies_a_blocked_syscall_with_eperm() {
         // built before the fork, so the child, which must stay simple, only loads it
         let filter = seccomp_filter().expect("build the filter");
+        let newer = NEWER_MOUNT_AND_QUOTA.map(|name| {
+            let syscall = ScmpSyscall::from_name(name).expect("resolve the syscall");
+            libc::c_long::from(syscall.as_raw_syscall())
+        });
         // SAFETY: the test thread forks; the child only makes the calls below and _exit
         match unsafe { libc::fork() } {
             -1 => panic!("fork failed"),
@@ -297,10 +399,27 @@ mod tests {
                         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
                     // SAFETY: getpid never fails and changes nothing
                     let allowed = unsafe { libc::getpid() } > 0;
-                    u8::from(!(denied && allowed)) * 72
+                    // when allowed, open_tree, fsconfig, mount_setattr and quotactl_fd refuse these
+                    // arguments with another error; the four others need root to tell EPERM apart
+                    let newer_denied = newer.iter().all(|&number| {
+                        let (invalid, none): (libc::c_long, libc::c_long) = (-1, 0);
+                        // SAFETY: an invalid descriptor or pointer, then null pointers and no flag:
+                        // each of these syscalls fails, even for root, and writes nothing
+                        let result =
+                            unsafe { libc::syscall(number, invalid, none, none, none, none) };
+                        result == -1
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                    });
+                    if !(denied && allowed) {
+                        72
+                    } else if !newer_denied {
+                        73
+                    } else {
+                        0
+                    }
                 };
                 // SAFETY: _exit does not run any destructor or atexit handler of the test process
-                unsafe { libc::_exit(i32::from(code)) };
+                unsafe { libc::_exit(code) };
             }
             pid => {
                 let mut status = 0;

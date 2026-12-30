@@ -2174,7 +2174,7 @@ mod tests {
             document
         };
         let newer = format!("{}.0.0", rootasrole_core::PACKAGE_VERSION.major + 1);
-        let refused = [None, Some("3.2.0"), Some("x"), Some(&newer)];
+        let refused = [None, Some("3.1.0"), Some("x"), Some(&newer)];
         // a policy file named by the root file
         let settings = root_settings(StorageMethod::JSON, &data, serde_json::json!([]));
         write_file(&root, &settings, StorageMethod::JSON, 0o600);
@@ -2189,6 +2189,7 @@ mod tests {
             );
         }
         for version in [
+            "3.2.0",
             "4.0.3",
             "4.1.0",
             &rootasrole_core::PACKAGE_VERSION.to_string(),
@@ -2202,7 +2203,7 @@ mod tests {
         }
         // the storage settings of the root file are read at any version, not its policy
         let mut settings = root_settings(StorageMethod::JSON, &data, serde_json::json!([]));
-        settings["version"] = Value::from("3.2.0");
+        settings["version"] = Value::from("3.1.0");
         write_file(&root, &settings, StorageMethod::JSON, 0o600);
         assert_eq!(
             find(&root, StorageMethod::JSON, "/usr/bin/ls").unwrap(),
@@ -2214,18 +2215,22 @@ mod tests {
             user_role("t", "/usr/bin/ls", &[]),
         );
         let mut old = settings.clone();
-        old["version"] = Value::from("3.2.0");
+        old["version"] = Value::from("3.1.0");
         write_file(&root, &old, StorageMethod::JSON, 0o600);
         assert!(matches!(
             find(&root, StorageMethod::JSON, "/usr/bin/ls"),
             Err(SrError::ConfigurationError)
         ));
-        old["version"] = Value::from("4.0.3");
-        write_file(&root, &old, StorageMethod::JSON, 0o600);
-        assert_eq!(
-            find(&root, StorageMethod::JSON, "/usr/bin/ls").unwrap(),
-            "t"
-        );
+        // 3.2.0: the root file of the package 4.0.0 of Debian and Ubuntu, which names itself
+        for version in ["3.2.0", "4.0.3"] {
+            old["version"] = Value::from(version);
+            write_file(&root, &old, StorageMethod::JSON, 0o600);
+            assert_eq!(
+                find(&root, StorageMethod::JSON, "/usr/bin/ls").unwrap(),
+                "t",
+                "{version}"
+            );
+        }
         write_file(&root, &settings, StorageMethod::JSON, 0o600);
         assert_eq!(
             find(&root, StorageMethod::JSON, "/usr/bin/ls").unwrap(),
@@ -2259,7 +2264,7 @@ mod tests {
             0o600,
         );
         let mut old = policy(user_role("t", "/usr/bin/cat", &[]));
-        old["version"] = Value::from("3.2.0");
+        old["version"] = Value::from("3.1.0");
         write_file(&directory.join("old.bin"), &old, StorageMethod::CBOR, 0o600);
         assert_eq!(
             find(&root, StorageMethod::JSON, "/usr/bin/ls").unwrap(),

@@ -39,6 +39,17 @@ const fn unchanged(_: &Migration<Value>, _: &mut Value) -> Result<(), MigrationE
 /// even when its format did not change, otherwise its documents cannot be migrated.
 pub const DOCUMENT_MIGRATIONS: &[Migration<Value>] = &[
     Migration {
+        from: || Version::new(3, 2, 0),
+        to: || Version::new(4, 0, 0),
+        up: unchanged,
+        down: |_, _| {
+            Err(MigrationError::MigrationFailed(
+                "the versions before 4.0.0 ignore workdir and umask, and would allow more: write the policy for 4.0.0"
+                    .to_string(),
+            ))
+        },
+    },
+    Migration {
         from: || Version::new(4, 0, 0),
         to: || Version::new(4, 0, 1),
         up: unchanged,
@@ -103,6 +114,12 @@ pub const DOCUMENT_MIGRATIONS: &[Migration<Value>] = &[
     Migration {
         from: || Version::new(4, 3, 1),
         to: || Version::new(4, 3, 2),
+        up: unchanged,
+        down: unchanged,
+    },
+    Migration {
+        from: || Version::new(4, 3, 2),
+        to: || Version::new(4, 3, 3),
         up: unchanged,
         down: unchanged,
     },
@@ -772,6 +789,108 @@ mod tests {
         serde_json::from_value::<Versioning<SPolicy>>(document).unwrap();
     }
 
+    /// The policy that the package 4.0.0 of Debian and Ubuntu installs, the file of 3.2.0.
+    fn package_policy_of_4_0_0() -> Value {
+        json!({
+            "version": "3.2.0",
+            "storage": {"method": "json", "settings": {"immutable": true, "path": "/etc/security/rootasrole.json"}},
+            "options": {
+                "timeout": {"type": "ppid", "duration": "00:05:00"},
+                "path": {
+                    "default": "delete",
+                    "add": ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin"]
+                },
+                "env": {
+                    "default": "delete",
+                    "override_behavior": false,
+                    "keep": [
+                        "HOME", "USER", "LOGNAME", "COLORS", "DISPLAY", "HOSTNAME", "KRB5CCNAME", "LS_COLORS",
+                        "PS1", "PS2", "XAUTHORY", "XAUTHORIZATION", "XDG_CURRENT_DESKTOP"
+                    ],
+                    "check": ["COLORTERM", "LANG", "LANGUAGE", "LC_.*", "LINGUAS", "TERM", "TZ"],
+                    "delete": ["PS4", "SHELLOPTS", "PERLLIB", "PERL5LIB", "PERL5OPT", "PYTHONINSPECT"],
+                    "set": {}
+                },
+                "authentication": "perform",
+                "root": "user",
+                "bounding": "strict"
+            },
+            "roles": [{
+                "name": "r_root",
+                "actors": [{"type": "user", "name": "alice"}, {"type": "user", "name": "root"}],
+                "tasks": [{
+                    "name": "t_root",
+                    "purpose": "access to every commands",
+                    "cred": {
+                        "setuid": {"fallback": "root", "default": "all"},
+                        "setgid": {"fallback": "root", "default": "all"},
+                        "capabilities": {"default": "all", "sub": ["CAP_LINUX_IMMUTABLE"]}
+                    },
+                    "commands": "all",
+                    "options": {"env": {"override_behavior": true}}
+                }, {
+                    "name": "t_chsr",
+                    "purpose": "Configure RootAsRole",
+                    "cred": {"setuid": "root", "setgid": "root", "capabilities": ["CAP_LINUX_IMMUTABLE"]},
+                    "commands": ["/usr/bin/chsr ^.*$"]
+                }]
+            }]
+        })
+    }
+
+    // the package 4.0.0 installs a policy marked 3.2.0, which had no migration path: after an
+    // upgrade of the package, dosr refused every command
+    #[test]
+    fn test_migrate_the_package_policy_of_4_0_0() {
+        let mut document = package_policy_of_4_0_0();
+        let migration = migrate_document(&mut document).unwrap().unwrap();
+        assert_eq!(migration.from, Version::new(3, 2, 0));
+        assert!(
+            migration
+                .changes
+                .contains(&r#"/options/env/check/3: "LC_.*" -> "LC_*""#.to_string()),
+            "{:?}",
+            migration.changes
+        );
+        assert_eq!(document["version"], FORMAT_VERSION.to_string());
+        assert_eq!(
+            document["options"]["env"]["delete"],
+            json!(ENV_DELETE_LIST_SLICE)
+        );
+        // dosr 4.0.0 read this file like one of its own version: it keeps that meaning
+        let mut same = package_policy_of_4_0_0();
+        same["version"] = json!("4.0.0");
+        let of_4_0_0 = migrate_document(&mut same).unwrap().unwrap();
+        assert_eq!(document, same);
+        assert_eq!(migration.changes, of_4_0_0.changes);
+        // the migrated document is valid for the current version
+        serde_json::from_value::<Versioning<SPolicy>>(document).unwrap();
+    }
+
+    // 3.2.0 ignores the options that came after it: a task limited to a directory would run
+    // anywhere
+    #[test]
+    fn test_no_policy_is_written_for_3_2_0() {
+        let to = Version::new(3, 2, 0);
+        for version in ["3.2.0", "3.1.0"] {
+            let error = writable_version(version).unwrap_err();
+            assert!(
+                error.contains("before 4.0.0 ignore workdir"),
+                "{version}: {error}"
+            );
+        }
+        let mut document = json!({
+            "version": PACKAGE_VERSION.to_string(),
+            "roles": [{"name": "r", "tasks": [{"name": "t", "options": {"workdir": "/srv"}}]}]
+        });
+        assert!(matches!(
+            migrate_document_to(&mut document, &to),
+            Err(MigrationError::MigrationFailed(_))
+        ));
+        // enough to go back to the package 4.0.0
+        assert!(writable_version("4.0.0").is_ok());
+    }
+
     #[test]
     fn test_migrate_document_keeps_invalid_entries_for_an_explicit_error() {
         let mut document = json!({
@@ -1158,7 +1277,7 @@ mod tests {
         let newer = Version::new(PACKAGE_VERSION.major + 1, 0, 0);
         assert!(writable_version(&newer.to_string()).is_err());
         // no migration path, from the version where it stops
-        for version in ["3.2.0", "4.1.0-rc.1", "4.1.5"] {
+        for version in ["3.3.0", "4.1.0-rc.1", "4.1.5"] {
             let error = writable_version(version).unwrap_err();
             assert!(
                 error.starts_with("No migration path found from ")

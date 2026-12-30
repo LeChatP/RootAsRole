@@ -2877,6 +2877,39 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
     }
 
+    // the root file of the package 4.0.0 of Debian and Ubuntu, marked 3.2.0: chsr upgrade had no
+    // migration path for it, and the package only logged the failure
+    #[test]
+    fn test_upgrade_the_root_file_of_the_package_4_0_0() {
+        let path = format!("{RAR_CFG_PATH}.upgrade-3.2.0");
+        let _cleanup = defer(|| {
+            let _ = fs::remove_file(format!("{RAR_CFG_PATH}.upgrade-3.2.0"));
+        });
+        fs::write(
+            &path,
+            format!(
+                r#"{{"version":"3.2.0","storage":{{"method":"json","settings":{{"path":"{path}","immutable":false}}}},"options":{{"env":{{"check":["LC_.*"]}}}},"roles":[{{"name":"r_root","actors":[{{"type":"user","name":"root"}}]}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(!upgrade(&path, "upgrade").unwrap());
+        let saved = read_json(&path);
+        assert_eq!(
+            saved["version"],
+            rootasrole_core::database::migrations::FORMAT_VERSION.to_string()
+        );
+        assert_eq!(
+            saved["options"]["env"]["check"],
+            serde_json::json!(["LC_*"])
+        );
+        assert_eq!(saved["roles"][0]["name"], "r_root");
+
+        // no way back to 3.2.0: nothing is written
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(upgrade(&path, "upgrade --to 3.2.0").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
     // chsr upgrade writes nothing with --check, nor when the policy is up to date: an upgrade of
     // the package through dosr, without CAP_LINUX_IMMUTABLE, cannot open an immutable policy for
     // writing
